@@ -1,0 +1,210 @@
+package com.jua.colab.tunnel
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.util.Base64
+import com.jua.colab.domain.model.TunnelState
+import com.jua.colab.engine.ColabWorkspaceEngine
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.io.BufferedReader
+import java.io.File
+import java.io.InputStreamReader
+import java.security.KeyStore
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509TrustManager
+import kotlin.math.min
+
+class CloudflaredTunnelManager(
+    private val context: Context,
+    private val engine: ColabWorkspaceEngine
+) {
+    companion object {
+        private val TRYCLOUDFLARE_REGEX = Regex("""https://[a-z0-9-]+\.trycloudflare\.com""")
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var supervisorJob: Job? = null
+    private var activeProcess: Process? = null
+    @Volatile
+    private var shouldRun = false
+
+    fun start(localPort: Int = 8765) {
+        shouldRun = true
+        supervisorJob?.cancel()
+        supervisorJob = scope.launch {
+            val binary = File(context.applicationInfo.nativeLibraryDir, "libcloudflared.so")
+            if (!binary.exists() || !binary.canExecute()) {
+                engine.updateTunnelState(
+                    TunnelState.BinaryMissing(
+                        "Bundle ARM64 libcloudflared.so in app/src/main/jniLibs/arm64-v8a/ for public trycloudflare URLs. Local MCP is live at http://127.0.0.1:$localPort/mcp (adb forward tcp:$localPort tcp:$localPort)."
+                    )
+                )
+                return@launch
+            }
+
+            var backoffSec = 2
+            var attempt = 0
+            val workDir = File(context.cacheDir, "cloudflared").apply { mkdirs() }
+            val caBundleFile = ensureAndroidCaBundle(workDir)
+            while (isActive && shouldRun) {
+                engine.updateTunnelState(TunnelState.Starting)
+                try {
+                    val dnsServers = resolveActiveDnsServers()
+                    val protocol = if (attempt % 2 == 0) "http2" else "auto"
+                    attempt++
+
+                    val pb = ProcessBuilder(
+                        binary.absolutePath,
+                        "tunnel",
+                        "--no-autoupdate",
+                        "--protocol",
+                        protocol,
+                        "--metrics",
+                        "127.0.0.1:0",
+                        "--url",
+                        "http://127.0.0.1:$localPort"
+                    ).apply {
+                        directory(workDir)
+                        redirectErrorStream(true)
+                        environment()["HOME"] = workDir.absolutePath
+                        environment()["TMPDIR"] = workDir.absolutePath
+                        environment()["XDG_CONFIG_HOME"] = workDir.absolutePath
+                        environment()["GODEBUG"] = "netdns=go"
+                        environment()["CLOUDFLARED_DNS_SERVERS"] = dnsServers
+                        if (caBundleFile != null) {
+                            environment()["SSL_CERT_FILE"] = caBundleFile.absolutePath
+                        }
+                        environment()["SSL_CERT_DIR"] = "/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts"
+                    }
+
+                    val proc = pb.start()
+                    activeProcess = proc
+                    val tailLogs = ArrayDeque<String>(25)
+
+                    BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
+                        while (isActive && shouldRun) {
+                            val line = reader.readLine() ?: break
+                            val trimmed = line.trim()
+                            if (trimmed.isNotEmpty()) {
+                                if (tailLogs.size >= 25) tailLogs.removeFirst()
+                                tailLogs.addLast(trimmed)
+                            }
+                            val match = TRYCLOUDFLARE_REGEX.find(line)
+                            if (match != null) {
+                                backoffSec = 2
+                                engine.updateTunnelState(TunnelState.Connected("${match.value}/mcp"))
+                            }
+                        }
+                    }
+
+                    val exitCode = proc.waitFor()
+                    if (shouldRun) {
+                        val detail = extractErrorDetail(tailLogs)
+                        val msg = if (detail != null) {
+                            "cloudflared exited (code $exitCode): $detail"
+                        } else {
+                            "cloudflared exited (code $exitCode)"
+                        }
+                        engine.updateTunnelState(
+                            TunnelState.Error(
+                                message = msg,
+                                retryInSec = backoffSec
+                            )
+                        )
+                        delay(backoffSec * 1000L)
+                        backoffSec = min(backoffSec * 2, 30)
+                    }
+                } catch (t: Throwable) {
+                    if (shouldRun) {
+                        engine.updateTunnelState(
+                            TunnelState.Error(
+                                message = t.message ?: "Tunnel launch failed",
+                                retryInSec = backoffSec
+                            )
+                        )
+                        delay(backoffSec * 1000L)
+                        backoffSec = min(backoffSec * 2, 30)
+                    }
+                } finally {
+                    activeProcess?.destroyForcibly()
+                    activeProcess = null
+                }
+            }
+        }
+    }
+
+    fun restart(localPort: Int = 8765) {
+        stop()
+        start(localPort)
+    }
+
+    fun stop() {
+        shouldRun = false
+        supervisorJob?.cancel()
+        supervisorJob = null
+        activeProcess?.destroyForcibly()
+        activeProcess = null
+        engine.updateTunnelState(TunnelState.Stopped)
+    }
+
+    private fun ensureAndroidCaBundle(workDir: File): File? {
+        return runCatching {
+            val caFile = File(workDir, "ca-certificates.crt")
+            val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+            tmf.init(null as KeyStore?)
+            val x509Tm = tmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull()
+                ?: return null
+            val issuers = x509Tm.acceptedIssuers
+            if (issuers.isNullOrEmpty()) return null
+            caFile.bufferedWriter().use { writer ->
+                for (cert in issuers) {
+                    val b64 = Base64.encodeToString(cert.encoded, Base64.NO_WRAP)
+                    writer.write("-----BEGIN CERTIFICATE-----\n")
+                    for (line in b64.chunked(64)) {
+                        writer.write(line)
+                        writer.write("\n")
+                    }
+                    writer.write("-----END CERTIFICATE-----\n")
+                }
+            }
+            caFile.takeIf { it.exists() && it.length() > 0L }
+        }.getOrNull()
+    }
+
+    private fun extractErrorDetail(logs: ArrayDeque<String>): String? {
+        if (logs.isEmpty()) return null
+        val priority = logs.lastOrNull { line ->
+            line.contains(" ERR ", ignoreCase = false) ||
+                line.contains("error", ignoreCase = true) ||
+                line.contains("failed", ignoreCase = true) ||
+                line.contains("fatal", ignoreCase = true) ||
+                line.contains("refused", ignoreCase = true) ||
+                line.contains("lookup ", ignoreCase = true)
+        }
+        return (priority ?: logs.lastOrNull())
+            ?.replace(Regex("""^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s+"""), "")
+            ?.take(240)
+    }
+
+    private fun resolveActiveDnsServers(): String {
+        val defaults = listOf("1.1.1.1:53", "8.8.8.8:53")
+        return runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val network = cm.activeNetwork
+            val props = cm.getLinkProperties(network)
+            val formatted = props?.dnsServers
+                ?.mapNotNull { it.hostAddress?.substringBefore('%')?.trim() }
+                ?.filter { it.isNotBlank() && !it.startsWith("fe80:", ignoreCase = true) }
+                ?.sortedBy { if (it.contains(":")) 1 else 0 } // prefer IPv4 DNS first on dual-stack mobile
+                ?.map { addr -> if (addr.contains(":")) "[$addr]:53" else "$addr:53" }
+                .orEmpty()
+            (formatted + defaults).distinct().joinToString(",")
+        }.getOrDefault(defaults.joinToString(","))
+    }
+}

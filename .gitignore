@@ -1,0 +1,38 @@
+# Gradle & Kotlin build caches
+.gradle/
+.kotlin/
+build/
+**/build/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# IDE & OS artifacts
+*.iml
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+*.bak
+*.tmp
+*.log
+.android-preview/
+
+# Local config, secrets & signing keys
+local.properties
+.env
+*.keystore
+*.jks
+debug.keystore
+debug.keystore.base64
+my-upload-key.jks
+
+# Compiled Android binaries & injected native libs
+*.apk
+*.aab
+*.ap_
+*.dex
+*.so
+app/src/main/jniLibs/
