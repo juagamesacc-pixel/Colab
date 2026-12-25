@@ -84,6 +84,7 @@ class CloudflaredTunnelManager(
                     }
 
                     val proc = pb.start()
+                    writeResolvConf(workDir, dnsServers)
                     activeProcess = proc
                     val tailLogs = ArrayDeque<String>(25)
 
@@ -192,6 +193,24 @@ class CloudflaredTunnelManager(
             ?.take(240)
     }
 
+    /**
+     * Drops a resolv.conf into the tunnel HOME/workdir with the filtered
+     * resolver list (no loopback stubs). Harmless where ignored, and helps
+     * resolvers that look beside $HOME instead of /etc — Android has no
+     * usable /etc/resolv.conf, which is how the [::1]:53 failure arises.
+     */
+    private fun writeResolvConf(workDir: File, dnsServers: String) {
+        runCatching {
+            val lines = dnsServers.split(',')
+                .map { it.trim().removeSuffix(":53").removeSurrounding("[", "]") }
+                .filter { it.isNotBlank() }
+                .joinToString("\n") { "nameserver $it" }
+            if (lines.isNotBlank()) {
+                File(workDir, "resolv.conf").writeText(lines + "\n")
+            }
+        }
+    }
+
     private fun resolveActiveDnsServers(): String {
         val defaults = listOf("1.1.1.1:53", "8.8.8.8:53")
         return runCatching {
@@ -200,7 +219,17 @@ class CloudflaredTunnelManager(
             val props = cm.getLinkProperties(network)
             val formatted = props?.dnsServers
                 ?.mapNotNull { it.hostAddress?.substringBefore('%')?.trim() }
-                ?.filter { it.isNotBlank() && !it.startsWith("fe80:", ignoreCase = true) }
+                ?.filter { addr ->
+                    val lower = addr.lowercase()
+                    lower.isNotBlank() &&
+                        !lower.startsWith("fe80:", ignoreCase = true) &&
+                        // Loopback stubs ([::1] / 127.0.0.1) make cloudflared's
+                        // Go resolver fail SRV lookups with "connection refused"
+                        // ("lookup … on [::1]:53") — never offer them; the
+                        // public defaults appended below take over instead.
+                        lower != "::1" && lower != "127.0.0.1" &&
+                        lower != "0.0.0.0" && lower != "::"
+                }
                 ?.sortedBy { if (it.contains(":")) 1 else 0 } // prefer IPv4 DNS first on dual-stack mobile
                 ?.map { addr -> if (addr.contains(":")) "[$addr]:53" else "$addr:53" }
                 .orEmpty()
