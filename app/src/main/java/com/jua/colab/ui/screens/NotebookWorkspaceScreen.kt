@@ -234,20 +234,20 @@ fun NotebookWorkspaceScreen(
                         val hasAnyBusyCell = notebook.cells.any {
                             it.state == CellExecState.RUNNING || it.state == CellExecState.QUEUED
                         }
-                        if (isVmConnected || hasAnyBusyCell) {
-                            IconButton(
-                                onClick = {
-                                    if (isVmConnected) showInterruptConfirmDialog = true
-                                    else onInterruptKernel()
-                                },
-                                modifier = Modifier.testTag("interrupt_kernel_button")
-                            ) {
-                                Icon(
-                                    Icons.Default.Stop,
-                                    contentDescription = "Interrupt kernel",
-                                    tint = MaterialTheme.colorScheme.onSurface
-                                )
-                            }
+                        // Global expand/collapse-all toggle — sits where the
+                        // square Stop (interrupt) icon used to be.
+                        IconButton(
+                            onClick = {
+                                globalCellsExpanded = !globalCellsExpanded
+                                globalCellsGeneration++
+                            },
+                            modifier = Modifier.testTag("notebook_toggle_cells_button")
+                        ) {
+                            Icon(
+                                imageVector = if (globalCellsExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = if (globalCellsExpanded) "Collapse all cells" else "Expand all cells",
+                                tint = MaterialTheme.colorScheme.onSurface
+                            )
                         }
                         if (isVmConnected) {
                             IconButton(
@@ -273,19 +273,6 @@ fun NotebookWorkspaceScreen(
                                 } else {
                                     MaterialTheme.colorScheme.onSurfaceVariant
                                 }
-                            )
-                        }
-                        IconButton(
-                            onClick = {
-                                globalCellsExpanded = !globalCellsExpanded
-                                globalCellsGeneration++
-                            },
-                            modifier = Modifier.testTag("notebook_toggle_cells_button")
-                        ) {
-                            Icon(
-                                imageVector = if (globalCellsExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                contentDescription = if (globalCellsExpanded) "Collapse all cells" else "Expand all cells",
-                                tint = MaterialTheme.colorScheme.onSurface
                             )
                         }
                         IconButton(
