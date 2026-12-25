@@ -519,7 +519,7 @@ fun CellOutputsPanel(
                                 value = withContext(Dispatchers.IO) { decodeBase64Bitmap(out.base64Data) }
                             }
                             if (bitmap != null) {
-                                val imageBitmap = bitmap
+                                val imageBitmap = requireNotNull(bitmap)
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
