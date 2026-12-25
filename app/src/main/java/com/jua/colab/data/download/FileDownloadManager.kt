@@ -173,7 +173,9 @@ class FileDownloadManager(
     fun pauseDownload(id: String) {
         scope.launch {
             pausedTaskIds.add(id)
-            val wasActive = activeJobs.remove(id)?.cancel(CancellationException("Paused by user")) == true
+            val activeJob = activeJobs.remove(id)
+            val wasActive = activeJob?.isActive == true
+            activeJob?.cancel(CancellationException("Paused by user"))
             speedByTaskId.update { it - id }
             if (!wasActive) {
                 // Not currently running (queued): pause in place, keeping bytes.
