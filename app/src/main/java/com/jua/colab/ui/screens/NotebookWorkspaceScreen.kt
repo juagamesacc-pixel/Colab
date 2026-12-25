@@ -1,6 +1,14 @@
 package com.jua.colab.ui.screens
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -166,6 +174,13 @@ fun NotebookWorkspaceScreen(
     val scrollDensity = LocalDensity.current
     val scrollMaxDragPx = remember(scrollDensity) { 2f * scrollDensity.density * 160f / 2.54f }
     val scrollMaxSpeedPxPerSec = remember(scrollDensity) { 1100f * scrollDensity.density }
+    // 1-based number of the cell currently at the top of the viewport —
+    // drives the floating position tag shown while scrolling.
+    val currentCellNumber by remember {
+        derivedStateOf {
+            (listState.firstVisibleItemIndex + 1).coerceIn(1, maxOf(1, notebook.cells.size))
+        }
+    }
     LaunchedEffect(listState) {
         var lastScrollEventMs = 0L
         var hideJob: kotlinx.coroutines.Job? = null
@@ -644,6 +659,58 @@ fun NotebookWorkspaceScreen(
                         contentDescription = "Drag up or down to scroll notebook",
                         modifier = Modifier.padding(10.dp).size(22.dp)
                     )
+                }
+            }
+
+            // Floating position tag: right edge, ~2.5 cm above centre.
+            // Shows the current cell while scrolling (manual or joystick),
+            // with the number animating in the scroll direction.
+            if (notebook.cells.isNotEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.8f),
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
+                    tonalElevation = 3.dp,
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .padding(end = 14.dp)
+                        .alpha(scrollFabAlpha)
+                        .graphicsLayer { translationY = -scrollMaxDragPx * 1.25f }
+                        .testTag("notebook_position_tag")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            text = "Cell",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        AnimatedContent(
+                            targetState = currentCellNumber,
+                            transitionSpec = {
+                                val dir = if (targetState >= initialState) 1 else -1
+                                (slideInVertically(tween(190)) { dir * it / 2 } + fadeIn(tween(190))) togetherWith
+                                    (slideOutVertically(tween(190)) { -dir * it / 2 } + fadeOut(tween(190))) using
+                                    SizeTransform(clip = false)
+                            },
+                            label = "cell_number"
+                        ) { number ->
+                            Text(
+                                text = "$number",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Text(
+                            text = " / ${notebook.cells.size}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
         }
