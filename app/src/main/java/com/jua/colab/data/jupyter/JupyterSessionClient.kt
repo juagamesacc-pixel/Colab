@@ -831,7 +831,7 @@ class JupyterSessionClient {
                         add(
                             RemoteFileItem(
                                 name = obj.optString("name"),
-                                path = obj.optString("path"),
+                                path = stripContentPrefix(obj.optString("path")),
                                 type = obj.optString("type", "file"),
                                 sizeBytes = if (obj.isNull("size")) null else obj.optLong("size"),
                                 lastModified = obj.optString("last_modified").takeIf { it.isNotBlank() }
@@ -1030,7 +1030,7 @@ class JupyterSessionClient {
                 val json = JSONObject(body)
                 RemoteFileItem(
                     name = json.optString("name"),
-                    path = json.optString("path"),
+                    path = stripContentPrefix(json.optString("path")),
                     type = json.optString("type", "file"),
                     sizeBytes = if (json.isNull("size")) null else json.optLong("size"),
                     lastModified = json.optString("last_modified").takeIf { it.isNotBlank() }
@@ -1668,10 +1668,33 @@ class JupyterSessionClient {
         return url
     }
 
+    /**
+     * True when this Jupyter server is rooted at the filesystem `/`, so the
+     * contents API addresses `/content/...` as `content/...`. The app works
+     * with `/content`-relative paths internally; when rooted, outgoing paths
+     * get the `content/` prefix and incoming item paths have it stripped, so
+     * the file manager always enters at `/content`.
+     */
+    @Volatile
+    private var filesystemRooted: Boolean = false
+
+    fun markFilesystemRooted() {
+        filesystemRooted = true
+    }
+
+    private fun stripContentPrefix(rawPath: String): String {
+        if (!filesystemRooted) return rawPath
+        val trimmed = rawPath.trimStart('/')
+        val stripped = trimmed.removePrefix("content/")
+        return if (stripped == "content") "" else stripped
+    }
+
     private fun encodePath(path: String): String {
-        val trimmed = path.trim().trimStart('/')
-        if (trimmed.isEmpty()) return ""
-        return trimmed.split("/")
-            .joinToString("/") { URLEncoder.encode(it, "UTF-8").replace("+", "%20") }
+        val trimmed = path.trim().trimStart('/').trimEnd('/')
+        val segments = mutableListOf<String>()
+        if (filesystemRooted) segments.add("content")
+        if (trimmed.isNotEmpty()) segments.addAll(trimmed.split("/").filter { it.isNotEmpty() })
+        if (segments.isEmpty()) return ""
+        return segments.joinToString("/") { URLEncoder.encode(it, "UTF-8").replace("+", "%20") }
     }
 }

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -383,7 +384,8 @@ fun EmptyStateCard(
     subtitle: String,
     modifier: Modifier = Modifier,
     actionText: String? = null,
-    onAction: (() -> Unit)? = null
+    onAction: (() -> Unit)? = null,
+    actionLoading: Boolean = false
 ) {
     GlassCard(modifier = modifier.fillMaxWidth(), contentPadding = PaddingValues(28.dp)) {
         Column(
@@ -406,7 +408,16 @@ fun EmptyStateCard(
             )
             if (actionText != null && onAction != null) {
                 Spacer(Modifier.size(16.dp))
-                GradientButton(text = actionText, onClick = onAction, modifier = Modifier.fillMaxWidth(0.7f))
+                if (actionLoading) {
+                    CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.5.dp)
+                    Spacer(Modifier.size(10.dp))
+                }
+                GradientButton(
+                    text = if (actionLoading) "Refreshing…" else actionText,
+                    onClick = onAction,
+                    enabled = !actionLoading,
+                    modifier = Modifier.fillMaxWidth(0.7f)
+                )
             }
         }
     }

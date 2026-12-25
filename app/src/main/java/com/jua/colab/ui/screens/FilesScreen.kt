@@ -27,12 +27,18 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ViewList
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddToDrive
 import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.Book
@@ -79,12 +85,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -113,6 +121,8 @@ import com.jua.colab.ui.theme.EmberBrush
 import com.jua.colab.ui.viewers.CodeFileViewer
 import com.jua.colab.ui.viewers.CsvViewer
 import com.jua.colab.ui.viewers.ImageViewer
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 private enum class FileFilter(val label: String) {
     ALL("All"), FOLDERS("Folders"), NOTEBOOKS("Notebooks"), CODE("Code"),
@@ -391,6 +401,32 @@ fun FilesScreen(
     var pendingArchiveCount by remember { mutableIntStateOf(0) }
     var createMenuOpen by remember { mutableStateOf(false) }
     var sortMenuOpen by remember { mutableStateOf(false) }
+    var isRefreshing by remember { mutableStateOf(false) }
+    val refreshScope = rememberCoroutineScope()
+    val refreshTransition = rememberInfiniteTransition(label = "files_refresh_spin")
+    val refreshSpin by refreshTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(650, easing = LinearEasing)),
+        label = "files_refresh_spin_value"
+    )
+
+    fun triggerRefresh(path: String = currentDirectory) {
+        onRefresh(path)
+        isRefreshing = true
+        refreshScope.launch {
+            delay(1600L)
+            isRefreshing = false
+        }
+    }
+
+    // Stop the spin as soon as the refreshed listing lands.
+    LaunchedEffect(files) {
+        if (isRefreshing) {
+            delay(350L)
+            isRefreshing = false
+        }
+    }
 
     val selectionMode = selection.isNotEmpty()
     val selectedItems = files.filter { it.path in selection }
@@ -603,14 +639,17 @@ fun FilesScreen(
                     }
                 }
                 IconButton(
-                    onClick = { onRefresh(currentDirectory) },
+                    onClick = { triggerRefresh(currentDirectory) },
                     enabled = isConnected,
                     modifier = Modifier.testTag("refresh_files_button")
                 ) {
                     Icon(
                         Icons.Default.Refresh,
                         contentDescription = "Refresh files",
-                        tint = MaterialTheme.colorScheme.onSurface
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.graphicsLayer {
+                            rotationZ = if (isRefreshing) refreshSpin else 0f
+                        }
                     )
                 }
             }
@@ -627,7 +666,7 @@ fun FilesScreen(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                BreadcrumbChip(label = "content", selected = segments.isEmpty()) {
+                BreadcrumbChip(label = "/content", selected = segments.isEmpty()) {
                     onRefresh("")
                 }
                 segments.forEachIndexed { index, segment ->
@@ -901,7 +940,8 @@ fun FilesScreen(
                             "Upload a file, create a notebook, or mount Google Drive to get started."
                         },
                         actionText = "Refresh",
-                        onAction = { onRefresh(currentDirectory) }
+                        onAction = { triggerRefresh(currentDirectory) },
+                        actionLoading = isRefreshing
                     )
                 }
                 gridView -> {
@@ -927,7 +967,11 @@ fun FilesScreen(
                                     beginArchiveBusy("Zipping ${item.name}…")
                                     onZipItem(item) { finishArchiveItem() }
                                 },
-                                onExtract = { destRequest = DestRequest(listOf(item), move = false, extract = true) },
+                                onExtractHere = {
+                                    beginArchiveBusy("Extracting ${item.name}…")
+                                    onUnzipItem(item, parentPath(item.path)) { finishArchiveItem() }
+                                },
+                                onExtractCustom = { destRequest = DestRequest(listOf(item), move = false, extract = true) },
                                 onRename = { renameTarget = item },
                                 onCopyTo = { destRequest = DestRequest(listOf(item), move = false) },
                                 onMoveTo = { destRequest = DestRequest(listOf(item), move = true) },
@@ -957,7 +1001,11 @@ fun FilesScreen(
                                     beginArchiveBusy("Zipping ${item.name}…")
                                     onZipItem(item) { finishArchiveItem() }
                                 },
-                                onExtract = { destRequest = DestRequest(listOf(item), move = false, extract = true) },
+                                onExtractHere = {
+                                    beginArchiveBusy("Extracting ${item.name}…")
+                                    onUnzipItem(item, parentPath(item.path)) { finishArchiveItem() }
+                                },
+                                onExtractCustom = { destRequest = DestRequest(listOf(item), move = false, extract = true) },
                                 onRename = { renameTarget = item },
                                 onCopyTo = { destRequest = DestRequest(listOf(item), move = false) },
                                 onMoveTo = { destRequest = DestRequest(listOf(item), move = true) },
@@ -1286,7 +1334,8 @@ private fun FileListRow(
     onLongClick: () -> Unit,
     onDownload: () -> Unit,
     onZip: () -> Unit,
-    onExtract: () -> Unit,
+    onExtractHere: () -> Unit,
+    onExtractCustom: () -> Unit,
     onRename: () -> Unit,
     onCopyTo: () -> Unit,
     onMoveTo: () -> Unit,
@@ -1404,9 +1453,13 @@ private fun FileListRow(
                             menuOpen = false
                             onZip()
                         },
-                        onExtract = {
+                        onExtractHere = {
                             menuOpen = false
-                            onExtract()
+                            onExtractHere()
+                        },
+                        onExtractCustom = {
+                            menuOpen = false
+                            onExtractCustom()
                         },
                         onRename = {
                             menuOpen = false
@@ -1446,7 +1499,8 @@ private fun FileGridCard(
     onLongClick: () -> Unit,
     onDownload: () -> Unit,
     onZip: () -> Unit,
-    onExtract: () -> Unit,
+    onExtractHere: () -> Unit,
+    onExtractCustom: () -> Unit,
     onRename: () -> Unit,
     onCopyTo: () -> Unit,
     onMoveTo: () -> Unit,
@@ -1572,9 +1626,13 @@ private fun FileGridCard(
                 menuOpen = false
                 onZip()
             },
-            onExtract = {
+            onExtractHere = {
                 menuOpen = false
-                onExtract()
+                onExtractHere()
+            },
+            onExtractCustom = {
+                menuOpen = false
+                onExtractCustom()
             },
             onRename = {
                 menuOpen = false
@@ -1608,7 +1666,8 @@ private fun FileItemMenu(
     onOpen: () -> Unit,
     onDownload: () -> Unit,
     onZip: () -> Unit,
-    onExtract: () -> Unit,
+    onExtractHere: () -> Unit,
+    onExtractCustom: () -> Unit,
     onRename: () -> Unit,
     onCopyTo: () -> Unit,
     onMoveTo: () -> Unit,
@@ -1630,12 +1689,36 @@ private fun FileItemMenu(
             )
         }
         if (item.type != "directory" && fileExtensionOf(item.path) == "zip") {
-            DropdownMenuItem(
-                text = { Text("Extract here…") },
-                leadingIcon = { Icon(Icons.Default.Unarchive, contentDescription = null) },
-                onClick = onExtract,
-                modifier = Modifier.testTag("file_action_extract_${item.name}")
-            )
+            var extractSubOpen by remember(item.path) { mutableStateOf(false) }
+            Box {
+                DropdownMenuItem(
+                    text = { Text("Extract to") },
+                    leadingIcon = { Icon(Icons.Default.Unarchive, contentDescription = null) },
+                    trailingIcon = { Icon(Icons.Default.ArrowDropDown, contentDescription = null) },
+                    onClick = { extractSubOpen = true },
+                    modifier = Modifier.testTag("file_action_extract_${item.name}")
+                )
+                DropdownMenu(expanded = extractSubOpen, onDismissRequest = { extractSubOpen = false }) {
+                    DropdownMenuItem(
+                        text = { Text("Here") },
+                        leadingIcon = { Icon(Icons.Default.FolderOpen, contentDescription = null) },
+                        onClick = {
+                            extractSubOpen = false
+                            onExtractHere()
+                        },
+                        modifier = Modifier.testTag("file_extract_here_${item.name}")
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Custom Path…") },
+                        leadingIcon = { Icon(Icons.Default.Folder, contentDescription = null) },
+                        onClick = {
+                            extractSubOpen = false
+                            onExtractCustom()
+                        },
+                        modifier = Modifier.testTag("file_extract_custom_${item.name}")
+                    )
+                }
+            }
         } else {
             DropdownMenuItem(
                 text = { Text("Compress (.zip)") },

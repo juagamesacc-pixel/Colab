@@ -81,7 +81,7 @@ fun CodeFileViewer(
     val history = remember(preview.path) { mutableStateListOf<String>() }
     var copied by remember { mutableStateOf(false) }
     var showDiscard by remember { mutableStateOf(false) }
-    var markdownPreview by remember(preview.path) { mutableStateOf(false) }
+    var markdownPreview by remember(preview.path) { mutableStateOf(true) }
 
     val dirty = text != preview.content
     val isMarkdown = preview.kind == FileKind.MARKDOWN
@@ -213,21 +213,40 @@ fun CodeFileViewer(
 
         if (isMarkdown) {
             Row(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                StatusPill(
-                    text = if (!markdownPreview) "Editing" else "Edit",
-                    containerColor = if (!markdownPreview) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
-                    contentColor = if (!markdownPreview) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.testTag("code_viewer_md_edit_tab")
-                )
-                // Tappable areas are handled by the row below; pills above are read-only labels.
-                TextButton(onClick = { markdownPreview = false }, modifier = Modifier.testTag("code_viewer_edit_tab")) {
-                    Text("Code")
+                Surface(
+                    onClick = { markdownPreview = true },
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (markdownPreview) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                    contentColor = if (markdownPreview) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f).testTag("code_viewer_preview_tab")
+                ) {
+                    Text(
+                        text = "Preview",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        modifier = Modifier.padding(vertical = 9.dp)
+                    )
                 }
-                TextButton(onClick = { markdownPreview = true }, modifier = Modifier.testTag("code_viewer_preview_tab")) {
-                    Text("Preview")
+                Surface(
+                    onClick = { markdownPreview = false },
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (!markdownPreview) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                    contentColor = if (!markdownPreview) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f).testTag("code_viewer_edit_tab")
+                ) {
+                    Text(
+                        text = "Edit",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        modifier = Modifier.padding(vertical = 9.dp)
+                    )
                 }
             }
         }

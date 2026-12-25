@@ -881,6 +881,20 @@ class ColabWorkspaceEngine(
         }
         emitEvent(actor, if (isReattach) "Reattached to ${runtime.label} ($liveKernelState)" else "${runtime.label} connected")
         listFiles("", actor)
+        // Some Jupyter servers are rooted at `/` instead of `/content`; the first
+        // listing then shows filesystem folders (bin, etc, …) next to `content`.
+        // Detect that shape so the file manager always enters at /content.
+        val firstListing = _files.value
+        val filesystemEntryNames = setOf(
+            "bin", "etc", "usr", "var", "opt", "home", "root", "proc", "sys",
+            "dev", "lib", "lib64", "sbin", "boot", "run", "srv", "tmp", "mnt", "media"
+        )
+        if (firstListing.any { it.type == "directory" && it.name == "content" } &&
+            firstListing.count { it.name in filesystemEntryNames } >= 3
+        ) {
+            jupyterClient.markFilesystemRooted()
+            listFiles("", actor)
+        }
         scope.launch { connectInteractiveTerminal() }
         return Result.success(runtime)
     }

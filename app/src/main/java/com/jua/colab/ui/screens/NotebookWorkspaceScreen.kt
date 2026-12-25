@@ -5,6 +5,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import android.content.Intent
 import android.net.Uri
@@ -39,6 +41,8 @@ import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -62,14 +66,19 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -78,6 +87,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.jua.colab.domain.model.ActorSource
 import com.jua.colab.domain.model.CellExecState
 import com.jua.colab.domain.model.CellOutput
@@ -93,6 +103,7 @@ import com.jua.colab.ui.theme.OnBrandGradient
 import com.jua.colab.ui.theme.McpCyan
 import com.jua.colab.ui.theme.StatusGreen
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -125,6 +136,28 @@ fun NotebookWorkspaceScreen(
 ) {
     val isVmConnected = runtimeState is RuntimeSessionState.Connected
     val listState = rememberLazyListState()
+    val notebookScope = rememberCoroutineScope()
+    // Cells start collapsed; the toolbar toggle flips every cell at once
+    // (bumping the generation clears per-cell overrides).
+    var globalCellsExpanded by remember { mutableStateOf(false) }
+    var globalCellsGeneration by remember { mutableIntStateOf(0) }
+    // Discreet scroll button: hidden near the top (scrolled < 3 cells),
+    // points down mid-list, and flips to up near the bottom.
+    val scrollButtonDirection by remember {
+        derivedStateOf {
+            val layout = listState.layoutInfo
+            val total = layout.totalItemsCount
+            val first = listState.firstVisibleItemIndex
+            val last = layout.visibleItemsInfo.lastOrNull()?.index ?: first
+            val fromBottom = (total - 1) - last
+            when {
+                total <= 5 -> null
+                first >= 3 && fromBottom <= 2 -> "up"
+                first >= 3 -> "down"
+                else -> null
+            }
+        }
+    }
     var showNewNotebookDialog by remember { mutableStateOf(false) }
     var showInterruptConfirmDialog by remember { mutableStateOf(false) }
 
@@ -242,12 +275,15 @@ fun NotebookWorkspaceScreen(
                             )
                         }
                         IconButton(
-                            onClick = { showNewNotebookDialog = true },
-                            modifier = Modifier.testTag("new_notebook_button")
+                            onClick = {
+                                globalCellsExpanded = !globalCellsExpanded
+                                globalCellsGeneration++
+                            },
+                            modifier = Modifier.testTag("notebook_toggle_cells_button")
                         ) {
                             Icon(
-                                Icons.Default.Add,
-                                contentDescription = "New notebook",
+                                imageVector = if (globalCellsExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = if (globalCellsExpanded) "Collapse all cells" else "Expand all cells",
                                 tint = MaterialTheme.colorScheme.onSurface
                             )
                         }
@@ -415,6 +451,7 @@ fun NotebookWorkspaceScreen(
         val isImeVisible = WindowInsets.isImeVisible
 
         // Notebook Cell List
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
         LazyColumn(
             state = listState,
             contentPadding = PaddingValues(
@@ -424,9 +461,7 @@ fun NotebookWorkspaceScreen(
                 bottom = if (isImeVisible) 56.dp else 16.dp
             ),
             verticalArrangement = Arrangement.spacedBy(12.dp),
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
+            modifier = Modifier.fillMaxSize()
         ) {
             itemsIndexed(notebook.cells, key = { _, c -> c.cellId }) { index, cell ->
                 NotebookCellCard(
@@ -436,6 +471,8 @@ fun NotebookWorkspaceScreen(
                     isVmConnected = isVmConnected,
                     isKernelReconnecting = isKernelReconnecting,
                     isRefreshingOutput = cell.cellId in refreshingCellIds,
+                    globalExpanded = globalCellsExpanded,
+                    globalGeneration = globalCellsGeneration,
                     onUpdateSource = { onUpdateCell(cell.cellId, it) },
                     onRun = { onRunCell(cell.cellId) },
                     onRequestInterrupt = { showInterruptConfirmDialog = true },
@@ -479,6 +516,40 @@ fun NotebookWorkspaceScreen(
                     }
                 }
             }
+        }
+
+        AnimatedVisibility(
+            visible = scrollButtonDirection != null,
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 18.dp, bottom = 18.dp)
+        ) {
+            val direction = scrollButtonDirection
+            Surface(
+                onClick = {
+                    val totalItems = listState.layoutInfo.totalItemsCount
+                    notebookScope.launch {
+                        if (direction == "up") {
+                            listState.animateScrollToItem(0)
+                        } else if (totalItems > 0) {
+                            listState.animateScrollToItem(totalItems - 1)
+                        }
+                    }
+                },
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.62f),
+                contentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.78f),
+                modifier = Modifier.testTag(
+                    if (direction == "up") "notebook_scroll_top_button" else "notebook_scroll_bottom_button"
+                )
+            ) {
+                Icon(
+                    imageVector = if (direction == "up") Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = if (direction == "up") "Scroll to top" else "Scroll to bottom",
+                    modifier = Modifier.padding(10.dp).size(22.dp)
+                )
+            }
+        }
         }
     }
 
@@ -557,6 +628,8 @@ private fun NotebookCellCard(
     isVmConnected: Boolean,
     isKernelReconnecting: Boolean,
     isRefreshingOutput: Boolean,
+    globalExpanded: Boolean,
+    globalGeneration: Int,
     onUpdateSource: (String) -> Unit,
     onRun: () -> Unit,
     onRequestInterrupt: () -> Unit,
@@ -762,12 +835,83 @@ private fun NotebookCellCard(
 
             Spacer(Modifier.height(8.dp))
 
-            SyntaxHighlightedCodeEditor(
-                code = cell.source,
-                onCodeChange = onUpdateSource,
-                isMarkdown = cell.type == CellType.MARKDOWN,
-                cellTestTag = "cell_editor_$index"
-            )
+            // Per-cell collapse: tall cells show 10 full lines plus ~5 lines
+            // fading out, with the expand button centred in the fade.
+            // Collapsed is the default; the toolbar toggle flips all cells.
+            val cellLineCount = remember(cell.source) { cell.source.count { it == '\n' } + 1 }
+            val canCollapse = cellLineCount > 15
+            var cellExpandedOverride by remember(cell.cellId, globalGeneration) { mutableStateOf<Boolean?>(null) }
+            val effectiveExpanded = cellExpandedOverride ?: globalExpanded
+            val collapsedEditorHeight = with(LocalDensity.current) { (15 * 20).sp.toDp() } + 20.dp
+            Box {
+                Box(
+                    modifier = Modifier.then(
+                        if (canCollapse && !effectiveExpanded) {
+                            Modifier.height(collapsedEditorHeight).clip(RoundedCornerShape(10.dp))
+                        } else {
+                            Modifier
+                        }
+                    )
+                ) {
+                    SyntaxHighlightedCodeEditor(
+                        code = cell.source,
+                        onCodeChange = onUpdateSource,
+                        isMarkdown = cell.type == CellType.MARKDOWN,
+                        cellTestTag = "cell_editor_$index"
+                    )
+                }
+                if (canCollapse && !effectiveExpanded) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .height(105.dp)
+                            .background(
+                                androidx.compose.ui.graphics.Brush.verticalGradient(
+                                    listOf(
+                                        androidx.compose.ui.graphics.Color.Transparent,
+                                        MaterialTheme.colorScheme.surface.copy(alpha = 0.97f)
+                                    )
+                                )
+                            )
+                    )
+                    Surface(
+                        onClick = { cellExpandedOverride = true },
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f),
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 34.dp)
+                            .testTag("cell_expand_$index")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ExpandMore,
+                            contentDescription = "Expand cell",
+                            modifier = Modifier.padding(7.dp).size(20.dp)
+                        )
+                    }
+                }
+            }
+            if (canCollapse && effectiveExpanded) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    TextButton(
+                        onClick = { cellExpandedOverride = false },
+                        modifier = Modifier.testTag("cell_collapse_$index")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ExpandLess,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("Collapse cell")
+                    }
+                }
+            }
 
             if (isVmConnected && cell.activeInputPrompt != null) {
                 InteractiveCellInputPrompt(
