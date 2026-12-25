@@ -983,6 +983,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun zipRemoteItem(item: RemoteFileItem, onDone: () -> Unit = {}) {
+        viewModelScope.launch {
+            try {
+                engine.zipItem(item.path, ActorSource.USER_GUI).fold(
+                    onSuccess = { dest -> _uiMessages.tryEmit("Created ${dest.substringAfterLast("/")}") },
+                    onFailure = { err -> _uiMessages.tryEmit(err.message ?: "Could not zip ${item.name}") }
+                )
+            } finally {
+                onDone()
+            }
+        }
+    }
+
+    fun unzipRemoteItem(item: RemoteFileItem, destDir: String, onDone: () -> Unit = {}) {
+        viewModelScope.launch {
+            try {
+                engine.unzipItem(item.path, destDir, ActorSource.USER_GUI).fold(
+                    onSuccess = { dest ->
+                        _uiMessages.tryEmit("Extracted ${item.name} to ${if (dest.isBlank()) "/content" else "/content/$dest"}")
+                    },
+                    onFailure = { err -> _uiMessages.tryEmit(err.message ?: "Could not extract ${item.name}") }
+                )
+            } finally {
+                onDone()
+            }
+        }
+    }
+
+    /** Recursive folder size for the Properties dialog (contents API has no directory size). */
+    fun fetchFolderSize(path: String, onResult: (Long?) -> Unit) {
+        viewModelScope.launch {
+            onResult(engine.folderSizeBytes(path).getOrNull())
+        }
+    }
+
     /** Lists a folder for the destination picker without disturbing Files-tab state. */
     fun fetchDirectory(
         path: String,
@@ -1037,6 +1072,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun cancelDownload(id: String) {
         app.fileDownloadManager.cancelDownload(id)
+    }
+
+    fun pauseDownload(id: String) {
+        app.fileDownloadManager.pauseDownload(id)
+    }
+
+    fun resumeDownload(id: String) {
+        if (engine.runtimeState.value !is RuntimeSessionState.Connected) {
+            _uiMessages.tryEmit("Connect to a Colab VM to resume download")
+            return
+        }
+        app.fileDownloadManager.resumeDownload(id)
     }
 
     fun retryDownload(id: String) {

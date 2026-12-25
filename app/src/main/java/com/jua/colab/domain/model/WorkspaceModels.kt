@@ -260,6 +260,7 @@ data class PendingExecutionApproval(
 enum class DownloadStatus {
     QUEUED,
     DOWNLOADING,
+    PAUSED,
     COMPLETED,
     FAILED,
     CANCELLED

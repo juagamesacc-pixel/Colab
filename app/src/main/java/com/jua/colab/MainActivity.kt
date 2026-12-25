@@ -582,6 +582,9 @@ fun ColabMcpApp(
                             onMoveItemTo = { item, destDir -> viewModel.moveRemoteFileTo(item.path, destDir) },
                             onFetchDirectory = viewModel::fetchDirectory,
                             onSavePreviewFile = viewModel::saveRemoteFile,
+                            onZipItem = viewModel::zipRemoteItem,
+                            onUnzipItem = viewModel::unzipRemoteItem,
+                            onFetchFolderSize = viewModel::fetchFolderSize,
                             onShowMessage = viewModel::notifyMessage
                         )
 
@@ -661,6 +664,8 @@ fun ColabMcpApp(
             downloads = downloads,
             onDismiss = { viewModel.setShowDownloadManager(false) },
             onCancelDownload = viewModel::cancelDownload,
+            onPauseDownload = viewModel::pauseDownload,
+            onResumeDownload = viewModel::resumeDownload,
             onRetryDownload = viewModel::retryDownload,
             onRemoveDownload = viewModel::removeDownload,
             onClearFinished = viewModel::clearFinishedDownloads,

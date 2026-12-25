@@ -25,6 +25,8 @@ import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
@@ -54,6 +56,8 @@ fun DownloadManagerModal(
     downloads: List<DownloadTask>,
     onDismiss: () -> Unit,
     onCancelDownload: (String) -> Unit,
+    onPauseDownload: (String) -> Unit = {},
+    onResumeDownload: (String) -> Unit = {},
     onRetryDownload: (String) -> Unit,
     onRemoveDownload: (String) -> Unit,
     onClearFinished: () -> Unit,
@@ -221,6 +225,8 @@ fun DownloadManagerModal(
                             DownloadTaskRow(
                                 task = task,
                                 onCancel = { onCancelDownload(task.id) },
+                                onPause = { onPauseDownload(task.id) },
+                                onResume = { onResumeDownload(task.id) },
                                 onRetry = { onRetryDownload(task.id) },
                                 onRemove = { onRemoveDownload(task.id) },
                                 onOpen = { onOpenDownloadedFile(task) }
@@ -237,6 +243,8 @@ fun DownloadManagerModal(
 private fun DownloadTaskRow(
     task: DownloadTask,
     onCancel: () -> Unit,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
     onRetry: () -> Unit,
     onRemove: () -> Unit,
     onOpen: () -> Unit
@@ -257,6 +265,7 @@ private fun DownloadTaskRow(
                         DownloadStatus.COMPLETED -> Icons.Default.CheckCircle
                         DownloadStatus.FAILED -> Icons.Default.ErrorOutline
                         DownloadStatus.QUEUED -> Icons.Default.Schedule
+                        DownloadStatus.PAUSED -> Icons.Default.Pause
                         else -> if (task.fileName.endsWith(".ipynb")) Icons.Default.Code else Icons.Default.Description
                     },
                     contentDescription = task.status.name,
@@ -291,12 +300,45 @@ private fun DownloadTaskRow(
                 when (task.status) {
                     DownloadStatus.QUEUED, DownloadStatus.DOWNLOADING -> {
                         IconButton(
+                            onClick = onPause,
+                            modifier = Modifier.testTag("pause_download_${task.id}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Pause,
+                                contentDescription = "Pause ${task.fileName}",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        IconButton(
                             onClick = onCancel,
                             modifier = Modifier.testTag("cancel_download_${task.id}")
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Close,
                                 contentDescription = "Cancel ${task.fileName}"
+                            )
+                        }
+                    }
+
+                    DownloadStatus.PAUSED -> {
+                        IconButton(
+                            onClick = onResume,
+                            modifier = Modifier.testTag("resume_download_${task.id}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PlayArrow,
+                                contentDescription = "Resume ${task.fileName}",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        IconButton(
+                            onClick = onRemove,
+                            modifier = Modifier.testTag("remove_download_${task.id}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.DeleteOutline,
+                                contentDescription = "Remove ${task.fileName} from list",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }
@@ -349,10 +391,10 @@ private fun DownloadTaskRow(
                 }
             }
 
-            if (task.status == DownloadStatus.DOWNLOADING || task.status == DownloadStatus.QUEUED) {
+            if (task.status == DownloadStatus.DOWNLOADING || task.status == DownloadStatus.QUEUED || task.status == DownloadStatus.PAUSED) {
                 Spacer(Modifier.height(6.dp))
                 val fraction = task.progressFraction
-                if (fraction != null && task.status == DownloadStatus.DOWNLOADING) {
+                if (fraction != null && task.status != DownloadStatus.QUEUED) {
                     LinearProgressIndicator(
                         progress = { fraction },
                         modifier = Modifier.fillMaxWidth()
@@ -363,6 +405,15 @@ private fun DownloadTaskRow(
                 Spacer(Modifier.height(4.dp))
                 val statusLabel = if (task.status == DownloadStatus.QUEUED) {
                     "Queued for download..."
+                } else if (task.status == DownloadStatus.PAUSED) {
+                    buildString {
+                        append("Paused • ")
+                        append(formatBytes(task.downloadedBytes))
+                        if (task.totalBytes > 0L) {
+                            val pct = ((task.downloadedBytes * 100L) / task.totalBytes).coerceIn(0L, 100L)
+                            append(" / ${formatBytes(task.totalBytes)} ($pct%)")
+                        }
+                    }
                 } else {
                     buildString {
                         append(formatBytes(task.downloadedBytes))

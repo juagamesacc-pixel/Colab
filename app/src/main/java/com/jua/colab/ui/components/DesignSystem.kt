@@ -313,22 +313,23 @@ fun GradientButton(
         Box(
             modifier = Modifier
                 .background(if (enabled) brush else Brush.linearGradient(listOf(scheme.surfaceContainerHigh, scheme.surfaceContainerHigh)))
-                .padding(vertical = 14.dp, horizontal = 16.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            // Soft top-light sheen (matchParentSize: fills the button box
-            // without inflating it — fillMaxSize here ballooned the height)
-            Box(
-                modifier = Modifier
-                    .matchParentSize()
-                    .background(
+                // Soft top-light sheen over the FULL button bounds (before
+                // padding). A matchParentSize child here only covered the
+                // padded content area and rendered as a glitchy inset band.
+                .background(
+                    if (enabled) {
                         Brush.linearGradient(
-                            colors = listOf(Color.White.copy(alpha = 0.18f), Color.Transparent),
+                            colors = listOf(Color.White.copy(alpha = 0.16f), Color.Transparent),
                             start = Offset(0f, 0f),
                             end = Offset(0f, Float.POSITIVE_INFINITY)
                         )
-                    )
-            )
+                    } else {
+                        Brush.linearGradient(listOf(Color.Transparent, Color.Transparent))
+                    }
+                )
+                .padding(vertical = 14.dp, horizontal = 16.dp),
+            contentAlignment = Alignment.Center
+        ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (icon != null) {
                     Icon(

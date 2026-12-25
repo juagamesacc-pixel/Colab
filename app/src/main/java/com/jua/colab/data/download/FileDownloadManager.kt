@@ -47,6 +47,7 @@ class FileDownloadManager(
     private val queueMutex = Mutex()
     private val speedByTaskId = MutableStateFlow<Map<String, Long>>(emptyMap())
     private val activeJobs = ConcurrentHashMap<String, Job>()
+    private val pausedTaskIds = ConcurrentHashMap.newKeySet<String>()
     private val ownedTaskIds = ConcurrentHashMap.newKeySet<String>()
     private var workerJob: Job? = null
 
@@ -101,7 +102,7 @@ class FileDownloadManager(
                 downloadDao.upsert(
                     item.copy(
                         status = DownloadStatus.QUEUED.name,
-                        downloadedBytes = 0L,
+                        downloadedBytes = partFileFor(item.id).length().coerceAtLeast(0L),
                         errorMessage = null,
                         updatedAtMs = now
                     )
@@ -153,6 +154,7 @@ class FileDownloadManager(
     fun cancelDownload(id: String) {
         scope.launch {
             activeJobs.remove(id)?.cancel(CancellationException("Cancelled by user"))
+            pausedTaskIds.remove(id)
             speedByTaskId.update { it - id }
             downloadDao.markStopped(
                 id = id,
@@ -161,6 +163,57 @@ class FileDownloadManager(
                 updatedAtMs = System.currentTimeMillis()
             )
             cleanupPartFile(id)
+        }
+    }
+
+    /**
+     * Pauses a download without discarding the partial .part file, so
+     * [resumeDownload] can continue from the exact byte offset on disk.
+     */
+    fun pauseDownload(id: String) {
+        scope.launch {
+            pausedTaskIds.add(id)
+            val wasActive = activeJobs.remove(id)?.cancel(CancellationException("Paused by user")) == true
+            speedByTaskId.update { it - id }
+            if (!wasActive) {
+                // Not currently running (queued): pause in place, keeping bytes.
+                val existing = downloadDao.getById(id) ?: return@launch
+                if (existing.status == DownloadStatus.QUEUED.name) {
+                    downloadDao.updateProgress(
+                        id = id,
+                        downloadedBytes = partFileFor(id).length().coerceAtLeast(0L),
+                        totalBytes = existing.totalBytes,
+                        status = DownloadStatus.PAUSED.name,
+                        updatedAtMs = System.currentTimeMillis()
+                    )
+                }
+            }
+            // If active, executeSingleDownload's CancellationException catch
+            // persists PAUSED status + exact part-file length.
+        }
+    }
+
+    fun resumeDownload(id: String) {
+        scope.launch {
+            val existing = downloadDao.getById(id) ?: return@launch
+            if (existing.status == DownloadStatus.QUEUED.name ||
+                existing.status == DownloadStatus.DOWNLOADING.name ||
+                existing.status == DownloadStatus.COMPLETED.name
+            ) {
+                return@launch
+            }
+            pausedTaskIds.remove(id)
+            ownedTaskIds.add(id)
+            downloadDao.upsert(
+                existing.copy(
+                    status = DownloadStatus.QUEUED.name,
+                    downloadedBytes = partFileFor(id).length().coerceAtLeast(0L),
+                    errorMessage = null,
+                    updatedAtMs = System.currentTimeMillis()
+                )
+            )
+            runCatching { ColabMcpForegroundService.startDownloadKeepAlive(context) }
+            ensureWorkerRunning()
         }
     }
 
@@ -185,6 +238,9 @@ class FileDownloadManager(
         scope.launch {
             val existing = downloadDao.getById(id) ?: return@launch
             ownedTaskIds.add(id)
+            pausedTaskIds.remove(id)
+            // Retry = restart from scratch (discard any partial .part).
+            cleanupPartFile(id)
             downloadDao.upsert(
                 existing.copy(
                     status = DownloadStatus.QUEUED.name,
@@ -201,6 +257,7 @@ class FileDownloadManager(
     fun removeDownload(id: String) {
         scope.launch {
             activeJobs.remove(id)?.cancel(CancellationException("Removed by user"))
+            pausedTaskIds.remove(id)
             speedByTaskId.update { it - id }
             downloadDao.deleteById(id)
             cleanupPartFile(id)
@@ -247,7 +304,8 @@ class FileDownloadManager(
     }
 
     private suspend fun executeSingleDownload(task: FileDownloadEntity) {
-        val partFile = File(File(context.cacheDir, "downloads").apply { mkdirs() }, "${task.id}.part")
+        val partFile = partFileFor(task.id)
+        var keepPartFile = false
         var lastPersistAtMs = 0L
         var lastSpeedSampleAtMs = System.currentTimeMillis()
         var lastSpeedSampleBytes = 0L
@@ -264,9 +322,16 @@ class FileDownloadManager(
                 }
             }
 
+            // Resume from the partial .part left by pause/interruption when present.
+            var resumeOffset = partFile.length().coerceAtLeast(0L)
+            if (task.totalBytes > 0L && resumeOffset > task.totalBytes) {
+                partFile.delete()
+                resumeOffset = 0L
+            }
+
             downloadDao.updateProgress(
                 id = task.id,
-                downloadedBytes = 0L,
+                downloadedBytes = resumeOffset,
                 totalBytes = task.totalBytes,
                 status = DownloadStatus.DOWNLOADING.name,
                 updatedAtMs = System.currentTimeMillis()
@@ -275,7 +340,8 @@ class FileDownloadManager(
             val result = jupyterClient.downloadFileToFile(
                 remotePath = task.remotePath,
                 destinationFile = partFile,
-                expectedSizeBytes = task.totalBytes
+                expectedSizeBytes = task.totalBytes,
+                resumeOffsetBytes = resumeOffset
             ) { downloaded, total ->
                 val now = System.currentTimeMillis()
                 val dt = (now - lastSpeedSampleAtMs).coerceAtLeast(1L)
@@ -312,12 +378,25 @@ class FileDownloadManager(
             )
         } catch (ce: CancellationException) {
             speedByTaskId.update { it - task.id }
-            downloadDao.markStopped(
-                id = task.id,
-                status = DownloadStatus.CANCELLED.name,
-                errorMessage = "Cancelled",
-                updatedAtMs = System.currentTimeMillis()
-            )
+            if (pausedTaskIds.remove(task.id)) {
+                // Paused by user: keep the .part file so resume can continue
+                // from the exact byte offset already on disk.
+                keepPartFile = true
+                downloadDao.updateProgress(
+                    id = task.id,
+                    downloadedBytes = partFile.length().coerceAtLeast(0L),
+                    totalBytes = task.totalBytes,
+                    status = DownloadStatus.PAUSED.name,
+                    updatedAtMs = System.currentTimeMillis()
+                )
+            } else {
+                downloadDao.markStopped(
+                    id = task.id,
+                    status = DownloadStatus.CANCELLED.name,
+                    errorMessage = "Cancelled",
+                    updatedAtMs = System.currentTimeMillis()
+                )
+            }
         } catch (t: Throwable) {
             speedByTaskId.update { it - task.id }
             downloadDao.markStopped(
@@ -327,7 +406,10 @@ class FileDownloadManager(
                 updatedAtMs = System.currentTimeMillis()
             )
         } finally {
-            runCatching { partFile.delete() }
+            if (!keepPartFile) {
+                runCatching { partFile.delete() }
+                pausedTaskIds.remove(task.id)
+            }
         }
     }
 
@@ -401,9 +483,14 @@ class FileDownloadManager(
         return candidate
     }
 
+    private fun partFileFor(id: String): File {
+        val dir = File(context.cacheDir, "downloads").apply { mkdirs() }
+        return File(dir, "$id.part")
+    }
+
     private fun cleanupPartFile(id: String) {
         runCatching {
-            File(File(context.cacheDir, "downloads"), "$id.part").delete()
+            partFileFor(id).delete()
         }
     }
 }

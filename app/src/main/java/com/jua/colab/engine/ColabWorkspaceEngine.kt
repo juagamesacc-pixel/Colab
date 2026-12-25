@@ -3085,6 +3085,152 @@ else:
         return res
     }
 
+    // ── Folder size / zip / unzip (silent kernel Python) ────────────────────
+
+    private fun pyStringLiteral(value: String): String = buildString {
+        append('"')
+        value.forEach { ch ->
+            when (ch) {
+                '\\' -> append("\\\\")
+                '"' -> append("\\\"")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                else -> append(ch)
+            }
+        }
+        append('"')
+    }
+
+    private fun absoluteRemotePath(path: String): String {
+        val clean = path.trim('/')
+        return if (clean.isEmpty()) "/content" else "/content/$clean"
+    }
+
+    /** Recursive on-disk size of a folder (Jupyter contents API reports no size for directories). */
+    suspend fun folderSizeBytes(path: String): Result<Long> {
+        val rel = path.trim('/')
+        val abs = absoluteRemotePath(rel)
+        val code = """
+            import os
+            def _colab_folder_size(p):
+                total = 0
+                for root, dirs, files in os.walk(p):
+                    for name in files:
+                        try:
+                            total += os.path.getsize(os.path.join(root, name))
+                        except OSError:
+                            pass
+                return total
+            _target_abs = ${pyStringLiteral(abs)}
+            _target = _target_abs if os.path.exists(_target_abs) else ${pyStringLiteral(rel)}
+            print("COLABSIZE=" + str(_colab_folder_size(_target)))
+        """.trimIndent()
+        val out = jupyterClient.executeCodeAndCollect(code, timeoutMs = 180_000L)
+            .getOrElse { return Result.failure(it) }
+        val size = Regex("COLABSIZE=(\\d+)").find(out)?.groupValues?.get(1)?.toLongOrNull()
+        return if (size != null) {
+            Result.success(size)
+        } else {
+            Result.failure(IllegalStateException("Could not measure folder size"))
+        }
+    }
+
+    /** Compresses a file/folder to `<name>.zip` next to it (…(1).zip, …(2).zip on collision). */
+    suspend fun zipItem(srcPath: String, actor: ActorSource = ActorSource.USER_GUI): Result<String> {
+        val src = srcPath.trim('/')
+        if (src.isBlank()) return Result.failure(IllegalArgumentException("Nothing to zip"))
+        val name = src.substringAfterLast("/")
+        val parent = src.substringBeforeLast("/", "")
+        var dest = joinRemotePath(parent, "$name.zip")
+        var counter = 1
+        while (jupyterClient.getFileInfo(dest).isSuccess) {
+            dest = joinRemotePath(parent, "$name ($counter).zip")
+            counter++
+        }
+        val absSrc = absoluteRemotePath(src)
+        val absDest = absoluteRemotePath(dest)
+        val code = """
+            import os, zipfile
+            def _colab_zip(src, dst):
+                with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as z:
+                    if os.path.isdir(src):
+                        base = os.path.dirname(src.rstrip("/"))
+                        for root, dirs, files in os.walk(src):
+                            for fname in files:
+                                full = os.path.join(root, fname)
+                                z.write(full, os.path.relpath(full, base))
+                    else:
+                        z.write(src, os.path.basename(src.rstrip("/")))
+            _src_abs = ${pyStringLiteral(absSrc)}
+            _src = _src_abs if os.path.exists(_src_abs) else ${pyStringLiteral(src)}
+            _dst = ${pyStringLiteral(absDest)} if _src == _src_abs else ${pyStringLiteral(dest)}
+            _colab_zip(_src, _dst)
+            print("COLABZIP=" + str(os.path.getsize(_dst)))
+        """.trimIndent()
+        val out = jupyterClient.executeCodeAndCollect(code, timeoutMs = 600_000L)
+            .getOrElse { return Result.failure(it) }
+        val reported = Regex("COLABZIP=(\\d+)").find(out)?.groupValues?.get(1)?.toLongOrNull()
+        if (reported == null || reported <= 0L) {
+            return Result.failure(IllegalStateException("Zip failed on the VM"))
+        }
+        emitEvent(actor, "${actorLabel(actor)} zipped $src to $dest")
+        listFiles(_currentDirectory.value, actor)
+        return Result.success(dest)
+    }
+
+    /** Extracts a zip archive into [destDir] (zip-slip guarded). */
+    suspend fun unzipItem(
+        srcPath: String,
+        destDir: String,
+        actor: ActorSource = ActorSource.USER_GUI
+    ): Result<String> {
+        val src = srcPath.trim('/')
+        val dest = destDir.trim('/')
+        if (!src.endsWith(".zip", ignoreCase = true)) {
+            return Result.failure(IllegalArgumentException("Not a zip file"))
+        }
+        val absSrc = absoluteRemotePath(src)
+        val absDest = absoluteRemotePath(dest)
+        val code = """
+            import os, zipfile
+            def _colab_unzip(src, dst):
+                os.makedirs(dst, exist_ok=True)
+                root = os.path.abspath(dst)
+                count = 0
+                with zipfile.ZipFile(src) as z:
+                    for member in z.infolist():
+                        target = os.path.abspath(os.path.join(root, member.filename))
+                        if target != root and not target.startswith(root + os.sep):
+                            continue
+                        if member.is_dir():
+                            os.makedirs(target, exist_ok=True)
+                        else:
+                            os.makedirs(os.path.dirname(target), exist_ok=True)
+                            with z.open(member) as f_in, open(target, "wb") as f_out:
+                                while True:
+                                    chunk = f_in.read(131072)
+                                    if not chunk:
+                                        break
+                                    f_out.write(chunk)
+                            count += 1
+                return count
+            _src_abs = ${pyStringLiteral(absSrc)}
+            _src = _src_abs if os.path.exists(_src_abs) else ${pyStringLiteral(src)}
+            _dst = ${pyStringLiteral(absDest)} if _src == _src_abs else ${pyStringLiteral(dest)}
+            print("COLABUNZIP=" + str(_colab_unzip(_src, _dst)))
+        """.trimIndent()
+        val out = jupyterClient.executeCodeAndCollect(code, timeoutMs = 600_000L)
+            .getOrElse { return Result.failure(it) }
+        val count = Regex("COLABUNZIP=(\\d+)").find(out)?.groupValues?.get(1)?.toLongOrNull()
+        if (count == null) {
+            return Result.failure(IllegalStateException("Extract failed on the VM"))
+        }
+        emitEvent(actor, "${actorLabel(actor)} extracted $src to ${dest.ifBlank { "/content" }}")
+        listFiles(_currentDirectory.value, actor)
+        return Result.success(dest)
+    }
+
     suspend fun connectInteractiveTerminal(rows: Int = 34, cols: Int = 64): Result<String> {
         if (_runtimeState.value !is RuntimeSessionState.Connected) {
             return Result.failure(IllegalStateException("No active Colab runtime"))

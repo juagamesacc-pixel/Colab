@@ -4,6 +4,9 @@ import com.jua.colab.domain.model.CellOutput
 import com.jua.colab.domain.model.RemoteFileItem
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -532,6 +535,73 @@ class JupyterSessionClient {
         return ws.send(msg.toString())
     }
 
+    /**
+     * Runs [code] silently on the kernel and collects its stdout until the
+     * kernel goes idle for this request. Used for background maintenance
+     * (folder sizes, zip/unzip) without touching notebook cells.
+     */
+    suspend fun executeCodeAndCollect(code: String, timeoutMs: Long): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                coroutineScope {
+                    val msgId = UUID.randomUUID().toString()
+                    val stdout = StringBuilder()
+                    val stderr = StringBuilder()
+                    var errorText: String? = null
+                    val done = CompletableDeferred<Unit>()
+                    val collectJob = async {
+                        iopubEvents.collect { event ->
+                            if (event is JupyterIopubEvent.ConnectionError) {
+                                errorText = event.message
+                                done.complete(Unit)
+                                return@collect
+                            }
+                            if (event.parentMsgId != msgId) return@collect
+                            when (event) {
+                                is JupyterIopubEvent.Output -> {
+                                    when (val out = event.output) {
+                                        is CellOutput.Stream -> {
+                                            if (out.name == "stderr") stderr.append(out.text) else stdout.append(out.text)
+                                        }
+                                        is CellOutput.ErrorOutput -> {
+                                            errorText = "${out.ename}: ${out.evalue}"
+                                        }
+                                        else -> Unit
+                                    }
+                                }
+                                is JupyterIopubEvent.ExecuteReply -> {
+                                    if (event.status == "error") {
+                                        errorText = listOfNotNull(event.ename, event.evalue)
+                                            .joinToString(": ")
+                                            .ifBlank { event.traceback.joinToString("\n") }
+                                    }
+                                }
+                                is JupyterIopubEvent.KernelStatus -> {
+                                    if (event.state == "idle") done.complete(Unit)
+                                }
+                                else -> Unit
+                            }
+                        }
+                    }
+                    val sent = sendSilentExecuteRequest(code, msgId)
+                    if (!sent) {
+                        collectJob.cancel()
+                        throw IOException("Kernel WebSocket is not connected")
+                    }
+                    try {
+                        withTimeoutOrNull(timeoutMs) { done.await() }
+                            ?: throw IOException("Kernel execution timed out")
+                    } finally {
+                        collectJob.cancel()
+                    }
+                    errorText?.let { err ->
+                        throw IOException(err.ifBlank { stderr.toString().trim() })
+                    }
+                    stdout.toString()
+                }
+            }
+        }
+
     fun sendInputReply(value: String, parentMsgId: String = ""): Boolean {
         val ws = kernelSocket ?: return false
         val msgId = UUID.randomUUID().toString()
@@ -802,6 +872,7 @@ class JupyterSessionClient {
         remotePath: String,
         destinationFile: File,
         expectedSizeBytes: Long = -1L,
+        resumeOffsetBytes: Long = 0L,
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit
     ): Result<Long> = withContext(Dispatchers.IO) {
         runCatching {
@@ -809,47 +880,63 @@ class JupyterSessionClient {
             val clean = encodePath(remotePath)
             destinationFile.parentFile?.mkdirs()
 
-            // Primary path: Jupyter raw file download stream (zero Base64 bloat for large checkpoints/datasets)
-            val streamReq = Request.Builder()
-                .url("$base/files/$clean?download=1")
-                .header("Accept", "*/*")
-                .get()
-                .build()
-
-            var streamedOk = false
-            var finalBytes = 0L
-            runCatching {
+            // Primary path: Jupyter raw file download stream (zero Base64 bloat
+            // for large checkpoints/datasets). Honors Range resume when the
+            // server supports it (206 + append); restarts from scratch when
+            // the server ignores Range (200) or rejects it (416).
+            suspend fun streamOnce(resumeFrom: Long): Long? {
+                val builder = Request.Builder()
+                    .url("$base/files/$clean?download=1")
+                    .header("Accept", "*/*")
+                if (resumeFrom > 0L) builder.header("Range", "bytes=$resumeFrom-")
+                val streamReq = builder.get().build()
                 downloadClient.newCall(streamReq).execute().use { resp ->
+                    if (resp.code == 416 && resumeFrom > 0L) return null
                     val contentType = resp.header("Content-Type").orEmpty().lowercase()
                     val isUnexpectedHtmlLogin = contentType.contains("text/html") &&
                         !remotePath.endsWith(".html", ignoreCase = true) &&
                         !remotePath.endsWith(".htm", ignoreCase = true)
-                    if (resp.isSuccessful && resp.body != null && !isUnexpectedHtmlLogin) {
-                        val body = resp.body!!
-                        val total = body.contentLength().takeIf { it > 0L } ?: expectedSizeBytes
-                        var downloaded = 0L
-                        val buffer = ByteArray(64 * 1024)
-                        FileOutputStream(destinationFile).use { out ->
-                            body.byteStream().use { input ->
-                                while (true) {
-                                    coroutineContext.ensureActive()
-                                    val read = input.read(buffer)
-                                    if (read == -1) break
-                                    out.write(buffer, 0, read)
-                                    downloaded += read
-                                    onProgress(downloaded, total)
-                                }
-                            }
-                            out.flush()
-                        }
-                        finalBytes = downloaded
-                        streamedOk = true
+                    if (!resp.isSuccessful || resp.body == null || isUnexpectedHtmlLogin) return null
+                    val body = resp.body!!
+                    val appending = resp.code == 206 && resumeFrom > 0L
+                    val rangeTotal = resp.header("Content-Range")
+                        ?.substringAfterLast("/")
+                        ?.trim()
+                        ?.toLongOrNull()
+                        ?.takeIf { it > 0L }
+                    val total = when {
+                        rangeTotal != null -> rangeTotal
+                        appending -> (body.contentLength().takeIf { it > 0L } ?: 0L) + resumeFrom
+                        else -> body.contentLength().takeIf { it > 0L } ?: expectedSizeBytes
                     }
+                    var downloaded = if (appending) resumeFrom else 0L
+                    val buffer = ByteArray(64 * 1024)
+                    FileOutputStream(destinationFile, appending).use { out ->
+                        body.byteStream().use { input ->
+                            while (true) {
+                                currentCoroutineContext().ensureActive()
+                                val read = input.read(buffer)
+                                if (read == -1) break
+                                out.write(buffer, 0, read)
+                                downloaded += read
+                                onProgress(downloaded, total)
+                            }
+                        }
+                        out.flush()
+                    }
+                    return downloaded
                 }
             }
 
-            if (streamedOk) {
-                return@runCatching finalBytes
+            val startOffset = resumeOffsetBytes.coerceAtLeast(0L)
+            var streamedBytes = streamOnce(startOffset)
+            if (streamedBytes == null && startOffset > 0L) {
+                // Server rejected the Range (416): restart from scratch.
+                streamedBytes = streamOnce(0L)
+            }
+
+            if (streamedBytes != null) {
+                return@runCatching streamedBytes
             }
 
             // Fallback path: Jupyter Contents API (?content=1) for virtual/mount endpoints

@@ -354,7 +354,9 @@ class ColabMcpForegroundService : Service() {
             }
 
             val notif = NotificationCompat.Builder(this, DOWNLOAD_CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.stat_sys_download)
+                // Static custom icon: the system animates stat_sys_download in
+                // the status bar while a progress notification is posted.
+                .setSmallIcon(R.drawable.ic_stat_download)
                 .setContentTitle(current.fileName)
                 .setContentText(progressText)
                 .setProgress(100, progressPct, fraction == null)
@@ -369,23 +371,20 @@ class ColabMcpForegroundService : Service() {
             val latestFinished = allDownloads.firstOrNull {
                 it.status == DownloadStatus.COMPLETED || it.status == DownloadStatus.FAILED
             }
-            if (latestFinished != null) {
-                val isOk = latestFinished.status == DownloadStatus.COMPLETED
+            if (latestFinished != null && latestFinished.status == DownloadStatus.FAILED) {
                 val notif = NotificationCompat.Builder(this, DOWNLOAD_CHANNEL_ID)
-                    .setSmallIcon(
-                        if (isOk) android.R.drawable.stat_sys_download_done
-                        else android.R.drawable.stat_notify_error
-                    )
-                    .setContentTitle(if (isOk) "Download complete" else "Download failed")
+                    .setSmallIcon(android.R.drawable.stat_notify_error)
+                    .setContentTitle("Download failed")
                     .setContentText(
-                        if (isOk) "${latestFinished.fileName} • ${latestFinished.localDisplayPath ?: "Saved"}"
-                        else "${latestFinished.fileName}: ${latestFinished.errorMessage ?: "Error"}"
+                        "${latestFinished.fileName}: ${latestFinished.errorMessage ?: "Error"}"
                     )
                     .setAutoCancel(true)
                     .setContentIntent(openAppIntent)
                     .build()
                 nm.notify(DOWNLOAD_NOTIFICATION_ID, notif)
             } else {
+                // Completed/cancelled/paused-only: remove the download
+                // notification outright so no stale download icon lingers.
                 nm.cancel(DOWNLOAD_NOTIFICATION_ID)
             }
         }

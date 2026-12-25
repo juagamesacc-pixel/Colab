@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddToDrive
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.Book
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -57,6 +58,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Sort
 import androidx.compose.material.icons.filled.TableChart
+import androidx.compose.material.icons.filled.Unarchive
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -74,6 +76,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -125,7 +128,11 @@ private enum class CreateKind(val label: String, val extension: String) {
     CSV("CSV file", "csv"), MARKDOWN("Markdown", "md"), NOTEBOOK("Notebook", "ipynb")
 }
 
-private data class DestRequest(val items: List<RemoteFileItem>, val move: Boolean)
+private data class DestRequest(
+    val items: List<RemoteFileItem>,
+    val move: Boolean,
+    val extract: Boolean = false
+)
 
 private fun parentPath(path: String): String = path.trim('/').substringBeforeLast("/", "")
 
@@ -217,6 +224,9 @@ fun FilesScreen(
     onMoveItemTo: (RemoteFileItem, String) -> Unit = { _, _ -> },
     onFetchDirectory: (String, (List<RemoteFileItem>) -> Unit, (String?) -> Unit) -> Unit =
         { _, ok, _ -> ok(emptyList()) },
+    onZipItem: (RemoteFileItem, () -> Unit) -> Unit = { _, done -> done() },
+    onUnzipItem: (RemoteFileItem, String, () -> Unit) -> Unit = { _, _, done -> done() },
+    onFetchFolderSize: (String, (Long?) -> Unit) -> Unit = { _, callback -> callback(null) },
     onSavePreviewFile: (String, String) -> Unit = { _, _ -> },
     onShowMessage: (String) -> Unit = {},
     modifier: Modifier = Modifier
@@ -377,6 +387,8 @@ fun FilesScreen(
     var deleteTargets by remember { mutableStateOf<List<RemoteFileItem>?>(null) }
     var propsTarget by remember { mutableStateOf<RemoteFileItem?>(null) }
     var destRequest by remember { mutableStateOf<DestRequest?>(null) }
+    var archiveBusy by remember { mutableStateOf<String?>(null) }
+    var pendingArchiveCount by remember { mutableIntStateOf(0) }
     var createMenuOpen by remember { mutableStateOf(false) }
     var sortMenuOpen by remember { mutableStateOf(false) }
 
@@ -385,6 +397,16 @@ fun FilesScreen(
 
     fun toggleSelect(item: RemoteFileItem) {
         selection = if (item.path in selection) selection - item.path else selection + item.path
+    }
+
+    fun beginArchiveBusy(label: String, count: Int = 1) {
+        pendingArchiveCount = count
+        archiveBusy = label
+    }
+
+    fun finishArchiveItem() {
+        pendingArchiveCount--
+        if (pendingArchiveCount <= 0) archiveBusy = null
     }
 
     fun handleItemClick(item: RemoteFileItem) {
@@ -829,6 +851,19 @@ fun FilesScreen(
                         }
                     }
                     SelectionAction(
+                        icon = Icons.Default.Archive,
+                        label = "Zip",
+                        tag = "files_action_zip"
+                    ) {
+                        if (selectedItems.isNotEmpty()) {
+                            beginArchiveBusy("Zipping ${selectedItems.size} item(s)…", selectedItems.size)
+                            selectedItems.forEach { item ->
+                                onZipItem(item) { finishArchiveItem() }
+                            }
+                            selection = emptySet()
+                        }
+                    }
+                    SelectionAction(
                         icon = Icons.Default.DeleteOutline,
                         label = "Delete",
                         tag = "files_action_delete",
@@ -888,6 +923,11 @@ fun FilesScreen(
                                     if (!selectionMode) selection = selection + item.path
                                 },
                                 onDownload = { onDownloadItem(item) },
+                                onZip = {
+                                    beginArchiveBusy("Zipping ${item.name}…")
+                                    onZipItem(item) { finishArchiveItem() }
+                                },
+                                onExtract = { destRequest = DestRequest(listOf(item), move = false, extract = true) },
                                 onRename = { renameTarget = item },
                                 onCopyTo = { destRequest = DestRequest(listOf(item), move = false) },
                                 onMoveTo = { destRequest = DestRequest(listOf(item), move = true) },
@@ -913,6 +953,11 @@ fun FilesScreen(
                                     if (!selectionMode) selection = selection + item.path
                                 },
                                 onDownload = { onDownloadItem(item) },
+                                onZip = {
+                                    beginArchiveBusy("Zipping ${item.name}…")
+                                    onZipItem(item) { finishArchiveItem() }
+                                },
+                                onExtract = { destRequest = DestRequest(listOf(item), move = false, extract = true) },
                                 onRename = { renameTarget = item },
                                 onCopyTo = { destRequest = DestRequest(listOf(item), move = false) },
                                 onMoveTo = { destRequest = DestRequest(listOf(item), move = true) },
@@ -1092,7 +1137,7 @@ fun FilesScreen(
     }
 
     propsTarget?.let { target ->
-        FilePropertiesDialog(item = target, onDismiss = { propsTarget = null })
+        FilePropertiesDialog(item = target, onDismiss = { propsTarget = null }, onFetchFolderSize = onFetchFolderSize)
     }
 
     destRequest?.let { request ->
@@ -1101,12 +1146,35 @@ fun FilesScreen(
             onDismiss = { destRequest = null },
             onFetchDirectory = onFetchDirectory,
             onConfirm = { destDir ->
-                request.items.forEach { item ->
-                    if (request.move) onMoveItemTo(item, destDir) else onCopyItemTo(item, destDir)
+                if (request.extract) {
+                    val item = request.items.firstOrNull()
+                    if (item != null) {
+                        beginArchiveBusy("Extracting ${item.name}…")
+                        onUnzipItem(item, destDir) { finishArchiveItem() }
+                    }
+                } else {
+                    request.items.forEach { item ->
+                        if (request.move) onMoveItemTo(item, destDir) else onCopyItemTo(item, destDir)
+                    }
+                    selection = emptySet()
                 }
                 destRequest = null
-                selection = emptySet()
             }
+        )
+    }
+
+    archiveBusy?.let { message ->
+        AlertDialog(
+            onDismissRequest = { },
+            title = { Text("Working on VM…") },
+            text = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(modifier = Modifier.size(22.dp))
+                    Spacer(Modifier.width(14.dp))
+                    Text(message)
+                }
+            },
+            confirmButton = { }
         )
     }
 }
@@ -1217,6 +1285,8 @@ private fun FileListRow(
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onDownload: () -> Unit,
+    onZip: () -> Unit,
+    onExtract: () -> Unit,
     onRename: () -> Unit,
     onCopyTo: () -> Unit,
     onMoveTo: () -> Unit,
@@ -1330,6 +1400,14 @@ private fun FileListRow(
                             menuOpen = false
                             onDownload()
                         },
+                        onZip = {
+                            menuOpen = false
+                            onZip()
+                        },
+                        onExtract = {
+                            menuOpen = false
+                            onExtract()
+                        },
                         onRename = {
                             menuOpen = false
                             onRename()
@@ -1367,6 +1445,8 @@ private fun FileGridCard(
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onDownload: () -> Unit,
+    onZip: () -> Unit,
+    onExtract: () -> Unit,
     onRename: () -> Unit,
     onCopyTo: () -> Unit,
     onMoveTo: () -> Unit,
@@ -1488,6 +1568,14 @@ private fun FileGridCard(
                 menuOpen = false
                 onDownload()
             },
+            onZip = {
+                menuOpen = false
+                onZip()
+            },
+            onExtract = {
+                menuOpen = false
+                onExtract()
+            },
             onRename = {
                 menuOpen = false
                 onRename()
@@ -1519,6 +1607,8 @@ private fun FileItemMenu(
     onDismiss: () -> Unit,
     onOpen: () -> Unit,
     onDownload: () -> Unit,
+    onZip: () -> Unit,
+    onExtract: () -> Unit,
     onRename: () -> Unit,
     onCopyTo: () -> Unit,
     onMoveTo: () -> Unit,
@@ -1537,6 +1627,21 @@ private fun FileItemMenu(
                 text = { Text("Download") },
                 leadingIcon = { Icon(Icons.Default.Download, contentDescription = null) },
                 onClick = onDownload
+            )
+        }
+        if (item.type != "directory" && fileExtensionOf(item.path) == "zip") {
+            DropdownMenuItem(
+                text = { Text("Extract here…") },
+                leadingIcon = { Icon(Icons.Default.Unarchive, contentDescription = null) },
+                onClick = onExtract,
+                modifier = Modifier.testTag("file_action_extract_${item.name}")
+            )
+        } else {
+            DropdownMenuItem(
+                text = { Text("Compress (.zip)") },
+                leadingIcon = { Icon(Icons.Default.Archive, contentDescription = null) },
+                onClick = onZip,
+                modifier = Modifier.testTag("file_action_zip_${item.name}")
             )
         }
         DropdownMenuItem(
@@ -1900,7 +2005,22 @@ private fun DeleteItemsDialog(
 // ── Properties dialog ───────────────────────────────────────────────────────
 
 @Composable
-private fun FilePropertiesDialog(item: RemoteFileItem, onDismiss: () -> Unit) {
+private fun FilePropertiesDialog(
+    item: RemoteFileItem,
+    onDismiss: () -> Unit,
+    onFetchFolderSize: (String, (Long?) -> Unit) -> Unit = { _, callback -> callback(null) }
+) {
+    var folderSize by remember(item.path) { mutableStateOf<Long?>(null) }
+    var folderSizeLoading by remember(item.path) { mutableStateOf(item.type == "directory") }
+    LaunchedEffect(item.path) {
+        if (item.type == "directory") {
+            folderSizeLoading = true
+            onFetchFolderSize(item.path) { size ->
+                folderSize = size
+                folderSizeLoading = false
+            }
+        }
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Properties") },
@@ -1921,7 +2041,18 @@ private fun FilePropertiesDialog(item: RemoteFileItem, onDismiss: () -> Unit) {
                     label = "Extension",
                     value = fileExtensionOf(item.path).uppercase().ifBlank { "—" }
                 )
-                item.sizeBytes?.let { PropertyRow(label = "Size", value = formatFileSize(it)) }
+                if (item.type == "directory") {
+                    PropertyRow(
+                        label = "Size",
+                        value = if (folderSizeLoading) {
+                            "Calculating…"
+                        } else {
+                            folderSize?.let { formatFileSize(it) } ?: "—"
+                        }
+                    )
+                } else {
+                    item.sizeBytes?.let { PropertyRow(label = "Size", value = formatFileSize(it)) }
+                }
                 item.lastModified?.let {
                     PropertyRow(label = "Modified", value = it.replace("T", " ").substringBefore("."))
                 }
@@ -1997,7 +2128,9 @@ private fun DestinationPickerDialog(
         onDismissRequest = onDismiss,
         title = {
             Text(
-                if (request.move) {
+                if (request.extract) {
+                    "Extract ${request.items.firstOrNull()?.name ?: "archive"} to…"
+                } else if (request.move) {
                     "Move ${request.items.size} item(s) to…"
                 } else {
                     "Copy ${request.items.size} item(s) to…"
@@ -2097,7 +2230,7 @@ private fun DestinationPickerDialog(
             TextButton(
                 onClick = { onConfirm(dir) },
                 modifier = Modifier.testTag("dest_picker_confirm")
-            ) { Text(if (request.move) "Move here" else "Copy here") }
+            ) { Text(when { request.extract -> "Extract here"; request.move -> "Move here"; else -> "Copy here" }) }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }
