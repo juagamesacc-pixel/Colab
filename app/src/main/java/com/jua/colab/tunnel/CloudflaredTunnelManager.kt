@@ -14,6 +14,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.BufferedReader
 import java.io.File
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.io.InputStreamReader
 import java.security.KeyStore
 import javax.net.ssl.TrustManagerFactory
@@ -33,6 +37,8 @@ class CloudflaredTunnelManager(
     private var activeProcess: Process? = null
     @Volatile
     private var shouldRun = false
+    private var dnsForwarderSocket: DatagramSocket? = null
+    private var dnsForwarderJob: Job? = null
 
     fun start(localPort: Int = 8765) {
         shouldRun = true
@@ -47,6 +53,8 @@ class CloudflaredTunnelManager(
                 )
                 return@launch
             }
+
+            startDnsForwarder(parseDnsUpstreams(resolveActiveDnsServers()))
 
             var backoffSec = 2
             var attempt = 0
@@ -147,6 +155,7 @@ class CloudflaredTunnelManager(
 
     fun stop() {
         shouldRun = false
+        stopDnsForwarder()
         supervisorJob?.cancel()
         supervisorJob = null
         activeProcess?.destroyForcibly()
@@ -210,6 +219,97 @@ class CloudflaredTunnelManager(
             }
         }
     }
+
+    /**
+     * Local DNS forwarder on 127.0.0.1:53.
+     *
+     * cloudflared's Go resolver reads /etc/resolv.conf, which Android apps
+     * cannot provide; with nothing there it falls back to loopback DNS
+     * ([127.0.0.1]:53 / [::1]:53) and every SRV/A lookup dies with
+     * "lookup … on [::1]:53: connection refused". Serving those queries
+     * ourselves — relaying each packet verbatim to the real resolvers
+     * (network DNS, then 1.1.1.1/8.8.8.8) — fixes resolution without
+     * needing cloudflared's run-only --dns-resolver-addrs flag (quick
+     * tunnels reject it) or any env var (quick mode ignores them all;
+     * verified against the bundled binary). If binding :53 is denied,
+     * we silently fall back to today's behaviour.
+     */
+    private fun startDnsForwarder(upstreams: List<Pair<String, Int>>) {
+        if (dnsForwarderSocket?.isClosed == false || upstreams.isEmpty()) return
+        val socket = runCatching {
+            DatagramSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 53))
+            }
+        }.getOrNull() ?: return
+        dnsForwarderSocket = socket
+        dnsForwarderJob = scope.launch {
+            val buffer = ByteArray(4096)
+            while (isActive && !socket.isClosed) {
+                val packet = DatagramPacket(buffer, buffer.size)
+                var receiveFailed = false
+                try {
+                    socket.receive(packet)
+                } catch (e: Exception) {
+                    if (socket.isClosed) break
+                    receiveFailed = true
+                }
+                if (receiveFailed) continue
+                val query = packet.data.copyOf(packet.length)
+                val clientAddress = packet.address
+                val clientPort = packet.port
+                launch {
+                    for ((host, port) in upstreams) {
+                        val upstreamSocket = runCatching { DatagramSocket() }.getOrNull() ?: continue
+                        try {
+                            upstreamSocket.soTimeout = 2500
+                            upstreamSocket.connect(InetAddress.getByName(host), port)
+                            upstreamSocket.send(DatagramPacket(query, query.size))
+                            val respBuffer = ByteArray(4096)
+                            val resp = DatagramPacket(respBuffer, respBuffer.size)
+                            upstreamSocket.receive(resp)
+                            runCatching {
+                                socket.send(DatagramPacket(respBuffer, resp.length, clientAddress, clientPort))
+                            }
+                            break
+                        } catch (e: Exception) {
+                            // Try the next upstream resolver.
+                        } finally {
+                            upstreamSocket.close()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun stopDnsForwarder() {
+        dnsForwarderJob?.cancel()
+        dnsForwarderJob = null
+        runCatching { dnsForwarderSocket?.close() }
+        dnsForwarderSocket = null
+    }
+
+    private fun parseDnsUpstreams(dnsServers: String): List<Pair<String, Int>> =
+        dnsServers.split(',').mapNotNull { raw ->
+            val entry = raw.trim()
+            if (entry.isBlank()) {
+                null
+            } else if (entry.startsWith("[")) {
+                val close = entry.indexOf(']')
+                if (close < 0) {
+                    null
+                } else {
+                    val host = entry.substring(1, close)
+                    val port = entry.substringAfter("]:", "53").toIntOrNull() ?: 53
+                    host to port
+                }
+            } else {
+                val idx = entry.lastIndexOf(':')
+                if (idx < 0) entry to 53
+                else entry.substring(0, idx) to (entry.substring(idx + 1).toIntOrNull() ?: 53)
+            }
+        }
 
     private fun resolveActiveDnsServers(): String {
         val defaults = listOf("1.1.1.1:53", "8.8.8.8:53")
