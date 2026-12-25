@@ -1,0 +1,170 @@
+name: Build Release APK (arm64-v8a + R8 + cloudflared)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-release-apk:
+    name: Release APK (arm64-v8a)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Go for cloudflared Android ARM64 build
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.x"
+
+      - name: Download & inject ARM64 libcloudflared.so
+        run: |
+          set -euo pipefail
+          JNI_DIR="app/src/main/jniLibs/arm64-v8a"
+          OUT_SO="$JNI_DIR/libcloudflared.so"
+          mkdir -p "$JNI_DIR"
+
+          # Build latest cloudflared release from source as a static ARM64 ELF binary
+          # (CGO_ENABLED=0 GOOS=linux GOARCH=arm64) with an injected Go DNS resolver override.
+          # Unlike GOOS=android (which can fail on //go:build !android dependencies), GOOS=linux
+          # CGO_ENABLED=0 compiles cleanly and runs directly on the Android ARM64 Linux kernel
+          # while bypassing Android's missing /etc/resolv.conf.
+          LATEST_TAG=$(curl -fsSL https://api.github.com/repos/cloudflare/cloudflared/releases/latest | jq -r '.tag_name // empty')
+          BUILT=0
+          if [ -n "$LATEST_TAG" ] && git clone --depth 1 --branch "$LATEST_TAG" https://github.com/cloudflare/cloudflared.git /tmp/cloudflared-src; then
+            cat <<'EOF' > /tmp/cloudflared-src/cmd/cloudflared/android_dns_init.go
+          package main
+
+          import (
+          	"context"
+          	"net"
+          	"os"
+          	"strings"
+          	"time"
+          )
+
+          func init() {
+          	raw := strings.TrimSpace(os.Getenv("CLOUDFLARED_DNS_SERVERS"))
+          	_, resolvErr := os.Stat("/etc/resolv.conf")
+          	if raw == "" && resolvErr == nil {
+          		return
+          	}
+
+          	var servers []string
+          	for _, s := range strings.Split(raw, ",") {
+          		s = strings.TrimSpace(s)
+          		if s != "" {
+          			servers = append(servers, s)
+          		}
+          	}
+          	servers = append(servers, "1.1.1.1:53", "8.8.8.8:53", "1.0.0.1:53")
+
+          	net.DefaultResolver = &net.Resolver{
+          		PreferGo: true,
+          		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+          			d := net.Dialer{Timeout: 4 * time.Second}
+          			dialNet := "udp"
+          			if strings.HasPrefix(network, "tcp") {
+          				dialNet = "tcp"
+          			}
+          			var lastErr error
+          			for _, srv := range servers {
+          				conn, err := d.DialContext(ctx, dialNet, srv)
+          				if err == nil {
+          					return conn, nil
+          				}
+          				lastErr = err
+          			}
+          			if lastErr != nil {
+          				return nil, lastErr
+          			}
+          			return d.DialContext(ctx, dialNet, "1.1.1.1:53")
+          		},
+          	}
+          }
+          EOF
+            if (cd /tmp/cloudflared-src && GOTOOLCHAIN=auto CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$GITHUB_WORKSPACE/$OUT_SO" ./cmd/cloudflared); then
+              echo "Built static ARM64 libcloudflared.so with Android DNS override from $LATEST_TAG (GOOS=linux)"
+              BUILT=1
+            elif (cd /tmp/cloudflared-src && GOTOOLCHAIN=auto CGO_ENABLED=0 GOOS=android GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$GITHUB_WORKSPACE/$OUT_SO" ./cmd/cloudflared); then
+              echo "Built static ARM64 libcloudflared.so with Android DNS override from $LATEST_TAG (GOOS=android)"
+              BUILT=1
+            fi
+          fi
+
+          if [ "$BUILT" -ne 1 ]; then
+            echo "WARNING: Source build failed; falling back to official cloudflared-linux-arm64 binary"
+            curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64" -o "$OUT_SO"
+          fi
+
+          chmod 0755 "$OUT_SO"
+          file "$OUT_SO"
+          ls -lh "$OUT_SO"
+
+      - name: Setup Gradle & Android cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare Fixed Release Keystore
+        env:
+          # Fixed signing identity for every build (never random/ephemeral).
+          # GitHub secrets, when set, override the defaults below.
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD || 'Jasim9085' }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || 'Jasim9085' }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_SRC="$GITHUB_WORKSPACE/signing/colab-upload-key.jks"
+          test -f "$KEYSTORE_SRC"
+          cp "$KEYSTORE_SRC" "$GITHUB_WORKSPACE/my-upload-key.jks"
+          # Fail fast if the fixed key/password/alias do not match.
+          keytool -list -keystore "$GITHUB_WORKSPACE/my-upload-key.jks" \
+            -storepass "$STORE_PASSWORD" -alias upload >/dev/null
+          echo "KEYSTORE_PATH=$GITHUB_WORKSPACE/my-upload-key.jks" >> "$GITHUB_ENV"
+          echo "STORE_PASSWORD=$STORE_PASSWORD" >> "$GITHUB_ENV"
+          echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+          echo "Fixed signing keystore ready (alias: upload)"
+
+      - name: Build arm64-v8a Release APK (with R8 minification)
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Verify APK contains libcloudflared.so (arm64-v8a only)
+        run: |
+          set -euo pipefail
+          APK_PATH=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          if [ -z "$APK_PATH" ]; then
+            echo "Error: Release APK not found!"
+            exit 1
+          fi
+          echo "Inspecting $APK_PATH"
+          unzip -l "$APK_PATH" | grep "lib/"
+          unzip -l "$APK_PATH" | grep -q "lib/arm64-v8a/libcloudflared.so"
+          if unzip -l "$APK_PATH" | grep -E "lib/(armeabi-v7a|x86|x86_64)/"; then
+            echo "Error: Unexpected non-arm64-v8a native libraries found!"
+            exit 1
+          fi
+          echo "APK_PATH=$APK_PATH" >> "$GITHUB_ENV"
+
+      - name: Upload Release APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: colab-mcp-arm64-release-apk
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+
+      - name: Publish GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: app/build/outputs/apk/release/*.apk

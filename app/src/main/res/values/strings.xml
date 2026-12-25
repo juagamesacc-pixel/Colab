@@ -1,0 +1,15 @@
+<resources>
+    <string name="app_name">Colab MCP</string>
+    <string name="mcp_channel_name">Colab MCP Bridge</string>
+    <string name="mcp_channel_description">Keeps the embedded MCP server and Cloudflare tunnel active for AI agent control.</string>
+    <string name="sign_in_google">Sign in with Google</string>
+    <string name="nav_notebook">Notebook</string>
+    <string name="nav_files">Files</string>
+    <string name="nav_terminal">Terminal</string>
+    <string name="nav_mcp">MCP Bridge</string>
+    <string name="action_copy_config">Copy MCP Config</string>
+    <string name="action_restart_tunnel">Restart Tunnel</string>
+    <string name="action_stop_service">Stop Service</string>
+    <string name="download_channel_name">File Downloads</string>
+    <string name="download_channel_description">Shows progress and completion alerts for files downloaded from Colab VMs.</string>
+</resources>
