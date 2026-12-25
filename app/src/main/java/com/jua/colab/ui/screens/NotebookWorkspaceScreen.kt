@@ -4,6 +4,10 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -49,6 +53,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -74,10 +79,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -86,6 +94,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -100,10 +109,14 @@ import com.jua.colab.domain.model.WorkspaceEvent
 import com.jua.colab.ui.components.CellOutputsPanel
 import com.jua.colab.ui.components.SyntaxHighlightedCodeEditor
 import com.jua.colab.ui.theme.BrandBrush
+import com.jua.colab.ui.theme.CodeTextStyle
 import com.jua.colab.ui.theme.OnBrandGradient
 import com.jua.colab.ui.theme.McpCyan
 import com.jua.colab.ui.theme.StatusGreen
+import com.jua.colab.ui.theme.UbuntuMonoFontFamily
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -142,21 +155,47 @@ fun NotebookWorkspaceScreen(
     // (bumping the generation clears per-cell overrides).
     var globalCellsExpanded by remember { mutableStateOf(false) }
     var globalCellsGeneration by remember { mutableIntStateOf(0) }
-    // Discreet scroll button: hidden near the top (scrolled < 3 cells),
-    // points down mid-list, and flips to up near the bottom.
-    val scrollButtonDirection by remember {
-        derivedStateOf {
-            val layout = listState.layoutInfo
-            val total = layout.totalItemsCount
-            val first = listState.firstVisibleItemIndex
-            val last = layout.visibleItemsInfo.lastOrNull()?.index ?: first
-            val fromBottom = (total - 1) - last
-            when {
-                total <= 5 -> null
-                first >= 3 && fromBottom <= 2 -> "up"
-                first >= 3 -> "down"
-                else -> null
+    // Scroll joystick button: appears as soon as the notebook starts
+    // scrolling, stays while scrolling continues, and fades shortly after.
+    // Dragging it vertically (±2 cm from neutral) auto-scrolls with speed
+    // proportional to displacement; releasing springs it back to centre.
+    var showScrollButton by remember { mutableStateOf(false) }
+    var isButtonDragging by remember { mutableStateOf(false) }
+    val scrollDragOffset = remember { androidx.compose.animation.core.Animatable(0f) }
+    val scrollDensity = LocalDensity.current
+    val scrollMaxDragPx = remember(scrollDensity) { 2f * scrollDensity.density * 160f / 2.54f }
+    val scrollMaxSpeedPxPerSec = remember(scrollDensity) { 1100f * scrollDensity.density }
+    LaunchedEffect(listState) {
+        var lastScrollEventMs = 0L
+        var hideJob: kotlinx.coroutines.Job? = null
+        snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
+            .drop(1)
+            .collect {
+                showScrollButton = true
+                lastScrollEventMs = System.currentTimeMillis()
+                if (hideJob?.isActive != true) {
+                    hideJob = launch {
+                        while (isActive) {
+                            delay(300L)
+                            if (!isButtonDragging &&
+                                System.currentTimeMillis() - lastScrollEventMs > 1500L
+                            ) {
+                                showScrollButton = false
+                                break
+                            }
+                        }
+                    }
+                }
             }
+    }
+    LaunchedEffect(isButtonDragging) {
+        if (!isButtonDragging) return@LaunchedEffect
+        while (isActive) {
+            val normalized = (scrollDragOffset.value / scrollMaxDragPx).coerceIn(-1f, 1f)
+            if (kotlin.math.abs(normalized) > 0.02f) {
+                listState.scrollBy(normalized * scrollMaxSpeedPxPerSec * 0.016f)
+            }
+            delay(16L)
         }
     }
     var showNewNotebookDialog by remember { mutableStateOf(false) }
@@ -461,7 +500,7 @@ fun NotebookWorkspaceScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier.fillMaxSize()
         ) {
-            itemsIndexed(notebook.cells, key = { _, c -> c.cellId }) { index, cell ->
+            itemsIndexed(notebook.cells, key = { _, c -> c.cellId }, contentType = { _, c -> c.type }) { index, cell ->
                 NotebookCellCard(
                     index = index,
                     totalCells = notebook.cells.size,
@@ -517,37 +556,94 @@ fun NotebookWorkspaceScreen(
         }
 
         val scrollFabAlpha by androidx.compose.animation.core.animateFloatAsState(
-            targetValue = if (scrollButtonDirection != null) 1f else 0f,
+            targetValue = if (showScrollButton || isButtonDragging) 1f else 0f,
             label = "scroll_fab_alpha"
         )
-        scrollButtonDirection?.let { direction ->
-            Surface(
-                onClick = {
-                    val totalItems = listState.layoutInfo.totalItemsCount
-                    notebookScope.launch {
-                        if (direction == "up") {
-                            listState.animateScrollToItem(0)
-                        } else if (totalItems > 0) {
-                            listState.animateScrollToItem(totalItems - 1)
-                        }
-                    }
-                },
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.62f),
-                contentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.78f),
+        if (showScrollButton || isButtonDragging) {
+            val maxDragDp = with(scrollDensity) { scrollMaxDragPx.toDp() }
+            Box(
                 modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = 18.dp, bottom = 18.dp)
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 14.dp)
                     .alpha(scrollFabAlpha)
-                    .testTag(
-                        if (direction == "up") "notebook_scroll_top_button" else "notebook_scroll_bottom_button"
-                    )
             ) {
-                Icon(
-                    imageVector = if (direction == "up") Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                    contentDescription = if (direction == "up") "Scroll to top" else "Scroll to bottom",
-                    modifier = Modifier.padding(10.dp).size(22.dp)
+                // ±2 cm travel track with a neutral centre point.
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .width(3.dp)
+                        .height(maxDragDp * 2 + 44.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.22f))
                 )
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(5.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f))
+                )
+                Surface(
+                    onClick = {
+                        // Tap (no drag): jump to the opposite end.
+                        val totalItems = listState.layoutInfo.totalItemsCount
+                        notebookScope.launch {
+                            if (totalItems > 0) {
+                                val target = if (listState.firstVisibleItemIndex < totalItems / 2) {
+                                    totalItems - 1
+                                } else {
+                                    0
+                                }
+                                listState.animateScrollToItem(target)
+                            }
+                        }
+                    },
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.72f),
+                    contentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f),
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .graphicsLayer { translationY = scrollDragOffset.value }
+                        .pointerInput(Unit) {
+                            detectDragGestures(
+                                onDragStart = { isButtonDragging = true },
+                                onDragEnd = {
+                                    isButtonDragging = false
+                                    notebookScope.launch {
+                                        scrollDragOffset.animateTo(
+                                            targetValue = 0f,
+                                            animationSpec = androidx.compose.animation.core.spring()
+                                        )
+                                    }
+                                },
+                                onDragCancel = {
+                                    isButtonDragging = false
+                                    notebookScope.launch {
+                                        scrollDragOffset.animateTo(
+                                            targetValue = 0f,
+                                            animationSpec = androidx.compose.animation.core.spring()
+                                        )
+                                    }
+                                },
+                                onDrag = { change, amount ->
+                                    change.consume()
+                                    notebookScope.launch {
+                                        scrollDragOffset.snapTo(
+                                            (scrollDragOffset.value + amount.y)
+                                                .coerceIn(-scrollMaxDragPx, scrollMaxDragPx)
+                                        )
+                                    }
+                                }
+                            )
+                        }
+                        .testTag("notebook_scroll_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.SwapVert,
+                        contentDescription = "Drag up or down to scroll notebook",
+                        modifier = Modifier.padding(10.dp).size(22.dp)
+                    )
+                }
             }
         }
         }
@@ -844,15 +940,54 @@ private fun NotebookCellCard(
             val effectiveExpanded = cellExpandedOverride ?: globalExpanded
             val collapsedEditorHeight = with(LocalDensity.current) { (15 * 20).sp.toDp() } + 20.dp
             Box {
-                Box(
-                    modifier = Modifier.then(
-                        if (canCollapse && !effectiveExpanded) {
-                            Modifier.height(collapsedEditorHeight).clip(RoundedCornerShape(10.dp))
-                        } else {
-                            Modifier
-                        }
-                    )
-                ) {
+                if (canCollapse && !effectiveExpanded) {
+                    // Lightweight first-15-lines preview with the same editor
+                    // chrome, instead of composing a full text field that
+                    // lays out every line — keeps long notebooks smooth.
+                    // Tapping the preview expands the real editor.
+                    val previewText = remember(cell.source) {
+                        cell.source.split("\n").take(15).joinToString("\n")
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+                            .clickable { cellExpandedOverride = true }
+                            .testTag("cell_preview_$index")
+                            .padding(vertical = 10.dp, horizontal = 8.dp)
+                    ) {
+                        Text(
+                            text = (1..15).joinToString("\n"),
+                            style = CodeTextStyle.copy(
+                                fontFamily = UbuntuMonoFontFamily,
+                                fontSize = 11.sp,
+                                lineHeight = 20.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+                            ),
+                            textAlign = TextAlign.End,
+                            modifier = Modifier.width(30.dp).padding(end = 6.dp)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .height(collapsedEditorHeight - 20.dp)
+                                .background(MaterialTheme.colorScheme.outlineVariant)
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            text = previewText,
+                            style = CodeTextStyle.copy(
+                                fontSize = 13.sp,
+                                lineHeight = 20.sp,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                fontFamily = UbuntuMonoFontFamily
+                            ),
+                            softWrap = false,
+                            modifier = Modifier.horizontalScroll(rememberScrollState())
+                        )
+                    }
+                } else {
                     SyntaxHighlightedCodeEditor(
                         code = cell.source,
                         onCodeChange = onUpdateSource,

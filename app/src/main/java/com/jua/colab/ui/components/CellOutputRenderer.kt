@@ -23,6 +23,7 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -62,6 +63,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -96,7 +98,9 @@ import com.jua.colab.domain.model.formatStreamTextForDisplay
 import com.jua.colab.ui.theme.CodeTextStyle
 import com.jua.colab.ui.theme.StatusGreen
 import com.jua.colab.ui.theme.UbuntuMonoFontFamily
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 @Composable
 fun CellOutputsPanel(
@@ -117,7 +121,11 @@ fun CellOutputsPanel(
         ProgressOutputParser.parseCombinedStreams(coalescedOutputs)
     }
 
-    var collapsed by remember { mutableStateOf(false) }
+    // Outputs stay collapsed by default; they auto-expand while the cell is
+    // running and auto-collapse again when it finishes — unless the user
+    // manually expanded them, which then sticks.
+    var manualOutputExpanded by rememberSaveable(cellId) { mutableStateOf<Boolean?>(null) }
+    val collapsed = manualOutputExpanded?.let { !it } ?: !isCellBusy
     var renderMarkdown by rememberSaveable(cellId) { mutableStateOf(false) }
     var showRawText by rememberSaveable(cellId) { mutableStateOf(false) }
     var wrapOverride by rememberSaveable(cellId) { mutableStateOf<Boolean?>(null) }
@@ -125,52 +133,32 @@ fun CellOutputsPanel(
     var zoomedImage by remember { mutableStateOf<ImageBitmap?>(null) }
 
     val useVisualLoaders = !showRawText && !renderMarkdown && parsedSummary.loaders.isNotEmpty()
-    val renderedBlocksCount = remember(coalescedOutputs, useVisualLoaders) {
+    // Single parsing pass for all three derived flags (previously each
+    // remember re-parsed every output text on every stream update).
+    val outputSummary = remember(coalescedOutputs, useVisualLoaders, renderMarkdown) {
         var count = if (useVisualLoaders) 1 else 0
+        var hasMonoText = false
+        var autoWrap = false
         coalescedOutputs.forEach { out ->
-            when (out) {
-                is CellOutput.Stream -> {
-                    val txt = if (useVisualLoaders) ProgressOutputParser.parseText(out.text).logText else formatStreamTextForDisplay(out.text)
-                    if (txt.isNotEmpty()) count++
-                }
-                is CellOutput.TextResult -> {
-                    val txt = if (useVisualLoaders) ProgressOutputParser.parseText(out.text).logText else formatStreamTextForDisplay(out.text)
-                    if (txt.isNotEmpty()) count++
-                }
-                else -> count++
-            }
-        }
-        count
-    }
-    val hasMonospaceText = remember(coalescedOutputs, useVisualLoaders, renderMarkdown) {
-        if (renderMarkdown) {
-            false
-        } else {
-            coalescedOutputs.any { out ->
-                when (out) {
-                    is CellOutput.Stream -> {
-                        val txt = if (useVisualLoaders) ProgressOutputParser.parseText(out.text).logText else formatStreamTextForDisplay(out.text)
-                        txt.isNotEmpty()
-                    }
-                    is CellOutput.TextResult -> {
-                        val txt = if (useVisualLoaders) ProgressOutputParser.parseText(out.text).logText else formatStreamTextForDisplay(out.text)
-                        txt.isNotEmpty()
-                    }
-                    else -> false
-                }
-            }
-        }
-    }
-    val autoWrapsDefault = remember(coalescedOutputs, useVisualLoaders) {
-        coalescedOutputs.any { out ->
             val txt = when (out) {
                 is CellOutput.Stream -> if (useVisualLoaders) ProgressOutputParser.parseText(out.text).logText else formatStreamTextForDisplay(out.text)
                 is CellOutput.TextResult -> if (useVisualLoaders) ProgressOutputParser.parseText(out.text).logText else formatStreamTextForDisplay(out.text)
-                else -> ""
+                else -> {
+                    count++
+                    ""
+                }
             }
-            txt.isNotEmpty() && shouldWrapMonospaceText(txt)
+            if (txt.isNotEmpty()) {
+                count++
+                if (!renderMarkdown) hasMonoText = true
+                if (shouldWrapMonospaceText(txt)) autoWrap = true
+            }
         }
+        Triple(count, hasMonoText, autoWrap)
     }
+    val renderedBlocksCount = outputSummary.first
+    val hasMonospaceText = outputSummary.second
+    val autoWrapsDefault = outputSummary.third
 
     LaunchedEffect(copiedRecently) {
         if (copiedRecently) {
@@ -198,7 +186,7 @@ fun CellOutputsPanel(
                 modifier = Modifier
                     .weight(1f)
                     .clip(RoundedCornerShape(6.dp))
-                    .clickable { collapsed = !collapsed }
+                    .clickable { manualOutputExpanded = collapsed }
                     .padding(vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -527,8 +515,8 @@ fun CellOutputsPanel(
                             }
                         }
                         is CellOutput.ImageOutput -> {
-                            val bitmap = remember(out.base64Data) {
-                                decodeBase64Bitmap(out.base64Data)
+                            val bitmap by produceState<ImageBitmap?>(null, out.base64Data) {
+                                value = withContext(Dispatchers.IO) { decodeBase64Bitmap(out.base64Data) }
                             }
                             if (bitmap != null) {
                                 Box(
@@ -1048,16 +1036,15 @@ private fun HorizontalScrollMonospaceOutput(
     text: String,
     color: Color
 ) {
-    val density = LocalDensity.current
-    var paneWidthPx by remember { mutableIntStateOf(0) }
-    val minWidth = with(density) { paneWidthPx.toDp() }
     SelectionContainer {
-        Box(
+        // BoxWithConstraints avoids an onSizeChanged state write (and the
+        // recomposition it triggers) every time the pane is measured.
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
-                .onSizeChanged { paneWidthPx = it.width }
                 .horizontalScroll(rememberScrollState())
         ) {
+            val minWidth = maxWidth
             Text(
                 text = text,
                 softWrap = false,
@@ -1096,6 +1083,15 @@ private fun decodeBase64Bitmap(raw: String): ImageBitmap? {
     return runCatching {
         val cleaned = raw.substringAfter("base64,").trim()
         val bytes = Base64.decode(cleaned, Base64.DEFAULT)
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+        // Downsample very large plots so decode + memory stay cheap; the
+        // on-card display caps at 320.dp tall and zoom still gets ~1600px.
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sampleSize = 1
+        while (bounds.outWidth / sampleSize > 1600 || bounds.outHeight / sampleSize > 1600) {
+            sampleSize *= 2
+        }
+        val options = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)?.asImageBitmap()
     }.getOrNull()
 }

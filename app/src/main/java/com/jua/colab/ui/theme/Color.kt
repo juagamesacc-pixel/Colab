@@ -67,6 +67,8 @@ val CodeComment = Color(0xFF8B84B5)
 val CodeNumber = Color(0xFFBD93F9)
 val CodeDecorator = Color(0xFFFFB86C)
 val CodeFunction = Color(0xFF50FA7B)
+val CodeProperty = Color(0xFF8BE9FD)
+val CodePunctuation = Color(0xFF9FA3C8)
 
 // ── Light theme counterparts (violet-tinted) ────────────────────────────────
 val LightCanvas = Color(0xFFF6F4FD)

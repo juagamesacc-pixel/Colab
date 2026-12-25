@@ -856,9 +856,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
 
-                item.type == "notebook" -> {
-                    _uiMessages.tryEmit("Only .ipynb files open in the Notebook tab")
-                }
+                // NOTE: no `item.type == "notebook"` guard here — Colab's
+                // contents API also tags Markdown files as type "notebook",
+                // which used to block .md files from ever reaching the
+                // markdown viewer below. Extension (.ipynb) decides routing.
 
                 else -> {
                     val kind = fileKindFor(path)
