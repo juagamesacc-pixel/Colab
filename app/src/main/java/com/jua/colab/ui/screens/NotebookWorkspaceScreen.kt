@@ -76,6 +76,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -518,13 +519,11 @@ fun NotebookWorkspaceScreen(
             }
         }
 
-        AnimatedVisibility(
-            visible = scrollButtonDirection != null,
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(end = 18.dp, bottom = 18.dp)
-        ) {
-            val direction = scrollButtonDirection
+        val scrollFabAlpha by androidx.compose.animation.core.animateFloatAsState(
+            targetValue = if (scrollButtonDirection != null) 1f else 0f,
+            label = "scroll_fab_alpha"
+        )
+        scrollButtonDirection?.let { direction ->
             Surface(
                 onClick = {
                     val totalItems = listState.layoutInfo.totalItemsCount
@@ -539,9 +538,13 @@ fun NotebookWorkspaceScreen(
                 shape = CircleShape,
                 color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.62f),
                 contentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.78f),
-                modifier = Modifier.testTag(
-                    if (direction == "up") "notebook_scroll_top_button" else "notebook_scroll_bottom_button"
-                )
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 18.dp, bottom = 18.dp)
+                    .alpha(scrollFabAlpha)
+                    .testTag(
+                        if (direction == "up") "notebook_scroll_top_button" else "notebook_scroll_bottom_button"
+                    )
             ) {
                 Icon(
                     imageVector = if (direction == "up") Icons.Default.ExpandLess else Icons.Default.ExpandMore,
