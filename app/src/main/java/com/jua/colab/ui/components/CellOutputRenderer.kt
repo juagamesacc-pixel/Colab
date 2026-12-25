@@ -519,15 +519,16 @@ fun CellOutputsPanel(
                                 value = withContext(Dispatchers.IO) { decodeBase64Bitmap(out.base64Data) }
                             }
                             if (bitmap != null) {
+                                val imageBitmap = bitmap
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clip(RoundedCornerShape(8.dp))
                                         .background(Color.White)
-                                        .clickable { zoomedImage = bitmap }
+                                        .clickable { zoomedImage = imageBitmap }
                                 ) {
                                     Image(
-                                        bitmap = bitmap,
+                                        bitmap = imageBitmap,
                                         contentDescription = "Cell plot output",
                                         contentScale = ContentScale.FillWidth,
                                         modifier = Modifier

@@ -217,7 +217,7 @@ fun SyntaxHighlightedCodeEditor(
         Box(
             modifier = Modifier
                 .width(1.dp)
-                .height(with(density) { (lineCount * lineHeightSp).toDp() })
+                .height(with(density) { (lineHeightSp * lineCount).toDp() })
                 .background(colorScheme.outlineVariant)
         )
 
