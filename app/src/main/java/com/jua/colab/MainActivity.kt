@@ -74,6 +74,7 @@ import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -83,7 +84,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -115,7 +118,7 @@ import com.jua.colab.ui.theme.OnBrandGradient
 import com.jua.colab.ui.theme.ColabMcpTheme
 import com.jua.colab.ui.theme.McpCyan
 import com.jua.colab.ui.theme.StatusGreen
-import com.jua.colab.ui.theme.StatusRed
+import com.jua.colab.ui.theme.NeonStatusRed
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.rememberCoroutineScope
@@ -458,13 +461,15 @@ fun ColabMcpApp(
                             }
                             Spacer(Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
+                                var titleWidthPx by remember { mutableIntStateOf(0) }
                                 Text(
                                     text = "Colab MCP",
                                     style = MaterialTheme.typography.titleLarge,
                                     maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.onSizeChanged { size -> titleWidthPx = size.width }
                                 )
-                                RuntimeStatusDots(runtimeState = runtimeState)
+                                RuntimeStatusDash(runtimeState = runtimeState, titleWidthPx = titleWidthPx)
                             }
                         }
                     },
@@ -830,12 +835,12 @@ private fun AccountSwitcherChip(
 }
 
 /**
- * Four evenly-spaced status dots spanning the top-bar title area (between the
- * title block on the left and the account/status chips on the right).
- * Green = connected, red = disconnected/error, grey + pulsing = provisioning.
+ * Single dash signal under the "Colab MCP" title, slightly narrower than the
+ * title text itself. Average green = connected, neon red = disconnected/error,
+ * grey + pulsing = provisioning.
  */
 @Composable
-private fun RuntimeStatusDots(runtimeState: RuntimeSessionState) {
+private fun RuntimeStatusDash(runtimeState: RuntimeSessionState, titleWidthPx: Int) {
     val isProvisioning = runtimeState is RuntimeSessionState.Provisioning
     val statusLabel = when (runtimeState) {
         is RuntimeSessionState.Connected -> "Runtime connected"
@@ -843,12 +848,12 @@ private fun RuntimeStatusDots(runtimeState: RuntimeSessionState) {
         is RuntimeSessionState.Error -> "Runtime error"
         RuntimeSessionState.Disconnected -> "No runtime connected"
     }
-    val dotColor = when (runtimeState) {
+    val dashColor = when (runtimeState) {
         is RuntimeSessionState.Connected -> StatusGreen
         is RuntimeSessionState.Provisioning -> MaterialTheme.colorScheme.onSurfaceVariant
-        else -> StatusRed
+        else -> NeonStatusRed
     }
-    val pulseTransition = rememberInfiniteTransition(label = "runtime_dot_pulse")
+    val pulseTransition = rememberInfiniteTransition(label = "runtime_dash_pulse")
     val pulseAlpha by pulseTransition.animateFloat(
         initialValue = 0.35f,
         targetValue = 1f,
@@ -856,27 +861,18 @@ private fun RuntimeStatusDots(runtimeState: RuntimeSessionState) {
             animation = tween(durationMillis = 650, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
         ),
-        label = "runtime_dot_pulse_alpha"
+        label = "runtime_dash_pulse_alpha"
     )
-    Row(
+    val dashWidth = with(LocalDensity.current) { (titleWidthPx * 0.85f).toDp() }
+    Box(
         modifier = Modifier
-            .fillMaxWidth()
             .padding(top = 5.dp, bottom = 1.dp)
-            .semantics { contentDescription = statusLabel },
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        repeat(4) {
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(
-                        dotColor.copy(alpha = if (isProvisioning) pulseAlpha else 1f)
-                    )
-            )
-        }
-    }
+            .width(dashWidth)
+            .height(3.dp)
+            .clip(RoundedCornerShape(50))
+            .background(dashColor.copy(alpha = if (isProvisioning) pulseAlpha else 1f))
+            .semantics { contentDescription = statusLabel }
+    )
 }
 
 @Composable
