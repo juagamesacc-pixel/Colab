@@ -288,6 +288,16 @@ fun NotebookWorkspaceScreen(
                                 tint = MaterialTheme.colorScheme.onSurface
                             )
                         }
+                        IconButton(
+                            onClick = { showNewNotebookDialog = true },
+                            modifier = Modifier.testTag("new_notebook_button")
+                        ) {
+                            Icon(
+                                Icons.Default.Add,
+                                contentDescription = "New notebook",
+                                tint = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
                     }
                 }
 
